@@ -38,13 +38,16 @@
 #include "panvk_physical_device.h"
 #include "panvk_wsi.h"
 
+/* Self-contained (enum + inline fallback) so the WSI mode can be consulted
+ * even when the kbase backend is not built. */
+#include "panvk_kbase_device.h"
+
 #include "pan_afbc.h"
 #include "pan_compiler.h"
 #include "pan_props.h"
 
 #if defined(HAVE_PAN_KMOD_KBASE)
 #include "kmod/kbase_kmod.h"
-#include "panvk_kbase_device.h"
 #include "panvk_kbase_dvfs.h"
 #include "panvk_kbase_timeline.h"
 #endif
@@ -501,10 +504,17 @@ physical_device_init(struct panvk_physical_device *device,
    vk_physical_device_dispatch_table_from_entrypoints(
       &dispatch_table, &panvk_physical_device_entrypoints, true);
    /* The physical-device WSI entry points are needed whenever a surface can
-    * exist at all, which for kbase means the software presentation path. */
-   if (!panvk_physical_device_uses_kbase(device) ||
-       getenv("PANVK_KBASE_WSI_SW") != NULL ||
-       getenv("PANVK_KBASE_WSI_NATIVE") != NULL)
+    * exist at all.  Surface creation is an instance-level entry point which is
+    * always registered, and the kbase instance advertises the VK_KHR_surface
+    * family of instance extensions, so the surface query entry points have to
+    * be registered in lock-step: leaving their dispatch slots NULL turns any
+    * vkGetPhysicalDeviceSurface*KHR call (e.g. the per-queue-family query
+    * issued by vulkaninfo) into a call through a NULL function pointer.
+    * WSI is therefore enabled by default for kbase and only withdrawn by an
+    * explicit PANVK_KBASE_WSI_NATIVE=0 (see panvk_kbase_wsi_mode()). */
+   const bool wsi_enabled = !panvk_physical_device_uses_kbase(device) ||
+                            panvk_kbase_wsi_mode() != PANVK_KBASE_WSI_DISABLED;
+   if (wsi_enabled)
       vk_physical_device_dispatch_table_from_entrypoints(
          &dispatch_table, &wsi_physical_device_entrypoints, false);
 
@@ -524,12 +534,12 @@ physical_device_init(struct panvk_physical_device *device,
 
    device->vk.supported_sync_types = device->sync_types;
 
-   /* WSI is normally skipped for kbase because it has no dma-buf exporter.
-    * With the software presentation path enabled it can still work, so allow
-    * opting in while the path is being verified. */
-   if (!panvk_physical_device_uses_kbase(device) ||
-       getenv("PANVK_KBASE_WSI_SW") != NULL ||
-       getenv("PANVK_KBASE_WSI_NATIVE") != NULL) {
+   /* WSI used to be skipped for kbase because it has no dma-buf exporter.
+    * The native path (dma-heap export) and the software presentation path are
+    * selected through panvk_kbase_wsi_mode(); only with the mode explicitly
+    * disabled is no wsi_device created, in which case the instance extension
+    * table has been withdrawn accordingly as well. */
+   if (wsi_enabled) {
       result = panvk_wsi_init(device);
       if (result != VK_SUCCESS)
          goto fail;
