@@ -102,6 +102,33 @@ panvk_kbase_heap_buf_desc_enabled(void)
 }
 
 static bool
+kbase_env_flag(const char *name)
+{
+   /* Same convention as PANVK_KBASE_WSI_KCPU_FENCES: unset or "0" means off,
+    * anything else means on. */
+   const char *option = getenv(name);
+   return option && strcmp(option, "0") != 0;
+}
+
+enum panvk_kbase_wsi_mode
+panvk_kbase_wsi_mode(void)
+{
+   /* PANVK_KBASE_WSI_NATIVE selects the native dma-heap export path and keeps
+    * precedence over PANVK_KBASE_WSI_SW when both switches are set. */
+   if (kbase_env_flag("PANVK_KBASE_WSI_NATIVE"))
+      return PANVK_KBASE_WSI_NATIVE;
+   if (kbase_env_flag("PANVK_KBASE_WSI_SW"))
+      return PANVK_KBASE_WSI_SW;
+   /* Switching the native path explicitly off without opting into the
+    * software path leaves the kbase device without WSI. */
+   if (getenv("PANVK_KBASE_WSI_NATIVE"))
+      return PANVK_KBASE_WSI_DISABLED;
+   /* Default: WSI stays on so the kbase physical device always matches the
+    * VK_KHR_surface family advertised at instance level. */
+   return PANVK_KBASE_WSI_NATIVE;
+}
+
+static bool
 valid_device_path(const char *path)
 {
    static const char prefix[] = "/dev/mali";
@@ -190,8 +217,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
    const bool api12 = !rollback_1_0 && !rollback_1_1;
    const bool api13 = api12 && !rollback_1_2;
    const bool api14 = api13 && !rollback_1_3;
-   const bool wsi_enabled = getenv("PANVK_KBASE_WSI_SW") != NULL ||
-                            getenv("PANVK_KBASE_WSI_NATIVE") != NULL;
+   const bool wsi_enabled = panvk_kbase_wsi_mode() != PANVK_KBASE_WSI_DISABLED;
 
    if (extensions) {
       *extensions = (struct vk_device_extension_table){0};

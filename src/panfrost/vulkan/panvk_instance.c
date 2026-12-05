@@ -246,6 +246,30 @@ static const struct vk_instance_extension_table panvk_kbase_instance_extensions 
    .KHR_wayland_surface = true,
 #endif
 };
+
+/* The same table with the surface family withdrawn.  It is used when kbase
+ * WSI is explicitly disabled (PANVK_KBASE_WSI_NATIVE=0): the physical device
+ * then registers neither the surface query entry points nor VK_KHR_swapchain,
+ * so the instance must not advertise surface creation either, otherwise
+ * applications end up calling vkGetPhysicalDeviceSurface*KHR through a NULL
+ * dispatch slot.  WSI is on by default (see panvk_kbase_wsi_mode()). */
+static const struct vk_instance_extension_table panvk_kbase_no_wsi_instance_extensions = {
+   .KHR_device_group_creation = true,
+   .KHR_get_physical_device_properties2 = true,
+   .KHR_external_memory_capabilities = true,
+   .KHR_external_semaphore_capabilities = true,
+   .KHR_external_fence_capabilities = true,
+   .EXT_debug_report = true,
+   .EXT_debug_utils = true,
+};
+
+static const struct vk_instance_extension_table *
+panvk_kbase_instance_extension_table(void)
+{
+   return panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_DISABLED
+             ? &panvk_kbase_no_wsi_instance_extensions
+             : &panvk_kbase_instance_extensions;
+}
 #endif
 
 static VkResult
@@ -374,7 +398,7 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
       return VK_ERROR_INITIALIZATION_FAILED;
    }
    if (instance->kbase.selection == PANVK_KBASE_SELECTION_EXPLICIT)
-      extensions = &panvk_kbase_instance_extensions;
+      extensions = panvk_kbase_instance_extension_table();
 #endif
    result = vk_instance_init(&instance->vk, extensions,
                              &dispatch_table, pCreateInfo, pAllocator);
@@ -449,7 +473,7 @@ panvk_EnumerateInstanceExtensionProperties(const char *pLayerName,
 #ifdef HAVE_PAN_KMOD_KBASE
    if (os_get_option("PANVK_KBASE_DEVICE")) {
       return vk_enumerate_instance_extension_properties(
-         &panvk_kbase_instance_extensions, pPropertyCount, pProperties);
+         panvk_kbase_instance_extension_table(), pPropertyCount, pProperties);
    }
 #endif
    return vk_enumerate_instance_extension_properties(

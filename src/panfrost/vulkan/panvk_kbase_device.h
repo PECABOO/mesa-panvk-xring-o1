@@ -25,6 +25,36 @@ enum panvk_kbase_selection {
    PANVK_KBASE_SELECTION_INVALID,
 };
 
+/* WSI mode of a kbase physical device.
+ *
+ * The instance always routes surface creation through wsi_instance_entrypoints
+ * and, for an explicit kbase selection, advertises the VK_KHR_surface family of
+ * instance extensions (see panvk_kbase_instance_extensions).  The kbase
+ * physical device therefore has to register the matching physical-device WSI
+ * entry points and VK_KHR_swapchain in lock-step, otherwise any
+ * vkGetPhysicalDeviceSurface*KHR query goes through a NULL dispatch slot and
+ * crashes the application (e.g. "vulkaninfo --summary" under Wayland).
+ *
+ * WSI is consequently enabled by default.  Only an explicit
+ * PANVK_KBASE_WSI_NATIVE=0 (without PANVK_KBASE_WSI_SW=1) withdraws it; the
+ * instance extension table is adjusted accordingly in that case. */
+enum panvk_kbase_wsi_mode {
+   PANVK_KBASE_WSI_DISABLED, /* PANVK_KBASE_WSI_NATIVE=0, no PANVK_KBASE_WSI_SW=1 */
+   PANVK_KBASE_WSI_SW,       /* PANVK_KBASE_WSI_SW=1: software presentation */
+   PANVK_KBASE_WSI_NATIVE,   /* default / PANVK_KBASE_WSI_NATIVE=1: dma-heap export */
+};
+
+#ifdef HAVE_PAN_KMOD_KBASE
+enum panvk_kbase_wsi_mode panvk_kbase_wsi_mode(void);
+#else
+static inline enum panvk_kbase_wsi_mode
+panvk_kbase_wsi_mode(void)
+{
+   /* Without the kbase backend the question is moot; keep WSI on. */
+   return PANVK_KBASE_WSI_NATIVE;
+}
+#endif
+
 enum panvk_kbase_selection panvk_kbase_select_device(
    const char *path, const char *restriction, char selected[PANVK_KBASE_PATH_SIZE]);
 VkResult panvk_kbase_open_device(const char *path,

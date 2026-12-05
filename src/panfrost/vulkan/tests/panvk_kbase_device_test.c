@@ -190,6 +190,55 @@ test_enumerate(void)
 }
 
 static void
+test_wsi_mode(void)
+{
+   struct vk_device_extension_table ext;
+
+   /* Default: the native WSI path is on so that the kbase physical device
+    * always registers the surface query entry points matching the
+    * VK_KHR_surface family advertised at instance level. */
+   unsetenv("PANVK_KBASE_WSI_NATIVE");
+   unsetenv("PANVK_KBASE_WSI_SW");
+   assert(panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_NATIVE);
+   memset(&ext, 0, sizeof(ext));
+   panvk_kbase_physical_device_capabilities(&ext, NULL);
+   assert(ext.KHR_external_memory_fd && ext.KHR_swapchain &&
+          ext.KHR_swapchain_mutable_format && ext.KHR_swapchain_maintenance1 &&
+          ext.KHR_incremental_present && ext.KHR_present_id &&
+          ext.KHR_present_wait && ext.EXT_hdr_metadata);
+
+   /* Explicit override: PANVK_KBASE_WSI_NATIVE=0 withdraws the swapchain
+    * family together with the WSI entry points. */
+   setenv("PANVK_KBASE_WSI_NATIVE", "0", 1);
+   assert(panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_DISABLED);
+   memset(&ext, 0, sizeof(ext));
+   panvk_kbase_physical_device_capabilities(&ext, NULL);
+   assert(ext.KHR_external_memory_fd && !ext.KHR_swapchain &&
+          !ext.KHR_swapchain_mutable_format &&
+          !ext.KHR_swapchain_maintenance1 && !ext.KHR_present_id &&
+          !ext.KHR_present_wait && !ext.EXT_hdr_metadata);
+
+   /* PANVK_KBASE_WSI_SW=1 opts into the software presentation path and is
+    * honoured even with the native switch off, PANVK_KBASE_WSI_NATIVE=1 keeps
+    * precedence when both are set and PANVK_KBASE_WSI_SW=0 alone falls back
+    * to the native default. */
+   setenv("PANVK_KBASE_WSI_SW", "1", 1);
+   assert(panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_SW);
+   memset(&ext, 0, sizeof(ext));
+   panvk_kbase_physical_device_capabilities(&ext, NULL);
+   assert(ext.KHR_swapchain && ext.KHR_present_wait);
+   setenv("PANVK_KBASE_WSI_NATIVE", "1", 1);
+   assert(panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_NATIVE);
+   setenv("PANVK_KBASE_WSI_SW", "0", 1);
+   unsetenv("PANVK_KBASE_WSI_NATIVE");
+   assert(panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_NATIVE);
+
+   /* Restore the explicit "off" state expected by test_policy(). */
+   setenv("PANVK_KBASE_WSI_NATIVE", "0", 1);
+   unsetenv("PANVK_KBASE_WSI_SW");
+}
+
+static void
 test_policy(void)
 {
    struct panvk_physical_device device = {0};
@@ -806,12 +855,17 @@ test_policy(void)
 int
 main(void)
 {
-   unsetenv("PANVK_KBASE_WSI_NATIVE");
+   /* WSI is on by default for kbase (panvk_kbase_wsi_mode()).  test_policy()
+    * encodes the capability surface without the swapchain family, so switch
+    * WSI explicitly off for it; the default and the override matrix are
+    * covered by test_wsi_mode(). */
+   setenv("PANVK_KBASE_WSI_NATIVE", "0", 1);
    unsetenv("PANVK_KBASE_WSI_SW");
    unsetenv("PANVK_KBASE_EXPERIMENT");
    test_selection();
    test_open();
    test_enumerate();
+   test_wsi_mode();
    test_policy();
    return 0;
 }
