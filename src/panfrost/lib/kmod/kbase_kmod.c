@@ -867,7 +867,7 @@ kbase_kmod_supports_panvk(const struct pan_kmod_dev *dev)
           dev->driver.version.major == 1 && dev->driver.version.minor >= 18 &&
           supported_gpu &&
           dev->props.gpu_variant == 4 &&
-          util_bitcount64(dev->props.shader_present) == 12 &&
+          util_bitcount64(dev->props.shader_present) >= 10 &&
           (dev->props.gpu_features & (1ull << 2)) &&
           MMU_FEATURES_VA_BITS(dev->props.mmu_features) == 48;
 }

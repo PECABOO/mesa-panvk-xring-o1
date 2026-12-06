@@ -23,6 +23,8 @@
 #include "kbase_csf.h"
 #include "kbase_kmod.h"
 #include "pan_kmod.h"
+#include "pan_model.h"
+#include "util/bitscan.h"
 #include "util/macros.h"
 #include "util/u_atomic.h"
 
@@ -38,6 +40,7 @@ struct kbase_csf_context {
    atomic_uint refs;
    atomic_bool cancelled;
    atomic_bool lost;
+   atomic_bool csg_create_112_unsupported;
    atomic_uint_least64_t last_status_poll_ns;
    mtx_t lock;
    mtx_t reader_lock;
@@ -92,6 +95,34 @@ struct kbase_csf_queue {
 
 static void diag_ring_alloc(const struct kbase_csf_queue *q);
 static void group_unref_locked(struct kbase_csf_group *group);
+
+/* Decide whether to attempt the 112-byte CS_QUEUE_GROUP_CREATE (0xc070803a)
+ * before falling back to the 40-byte _1_18 variant (0xc028803a).  Both layouts
+ * carry the exact same active input fields here (including csi_handlers and
+ * dvs_buf).  XRING O1's 16-core G925 kernel (kbase 1.30) rejects 0xc070803a
+ * with ENOTTY and logs "Unknown ioctl 0xc070803a nr:58" into dmesg on every
+ * call, so skip the probe on that SKU (and after any ENOTTY on this context).
+ * Override with PANVK_KBASE_CSG_CREATE_1_18=1 (skip) or =0 (force probe). */
+static bool
+kbase_csf_should_try_group_create_112(const struct kbase_csf_context *ctx)
+{
+   if (!pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 25))
+      return false;
+   if (atomic_load_explicit(&ctx->csg_create_112_unsupported,
+                            memory_order_relaxed))
+      return false;
+
+   const char *env = getenv("PANVK_KBASE_CSG_CREATE_1_18");
+   if (env && *env)
+      return strcmp(env, "0") == 0;
+
+   const struct pan_kmod_dev *dev = ctx->dev;
+   if (pan_prod_id(dev->props.gpu_id) == PAN_PROD_ID(13, 8, 0) &&
+       util_bitcount64(dev->props.shader_present) == 16)
+      return false;
+
+   return true;
+}
 
 static bool
 ctx_is_lost(struct kbase_csf_context *ctx)
@@ -567,7 +598,7 @@ kbase_csf_group_create(struct kbase_csf_context *ctx, uint32_t stream_count,
     * vendor kernel ignores the tail, and enabling fault reporting would be a
     * separate behaviour change).  Fall back to _1_18 when the kernel does not
     * know the new request, so the OOM flag is never silently dropped. */
-   if (pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 25)) {
+   if (kbase_csf_should_try_group_create_112(ctx)) {
       union kbase_ioctl_cs_queue_group_create req = {
          .in = {
             .tiler_mask = 1,
@@ -600,6 +631,8 @@ kbase_csf_group_create(struct kbase_csf_context *ctx, uint32_t stream_count,
          errno = error;
          return NULL;
       }
+      atomic_store_explicit(&ctx->csg_create_112_unsupported, true,
+                            memory_order_relaxed);
    }
    if (pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 18)) {
       union kbase_ioctl_cs_queue_group_create_1_18 req = {
