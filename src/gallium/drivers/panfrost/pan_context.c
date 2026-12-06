@@ -7,6 +7,7 @@
  */
 
 #include <errno.h>
+#include <inttypes.h>
 #include <poll.h>
 
 #include "pan_bo.h"
@@ -34,6 +35,9 @@
 #include "kmod/pan_kmod.h"
 #ifdef HAVE_PAN_KMOD_KBASE
 #include "kmod/kbase_csf.h"
+#include "kmod/kbase_kmod.h"
+#include "drm-uapi/dma-buf.h"
+#include "util/u_debug.h"
 #endif
 #include "decode.h"
 #include "pan_blitter.h"
@@ -58,6 +62,109 @@ panfrost_writes_point_size(struct panfrost_context *ctx)
 
 /* The entire frame is in memory -- send it off to the kernel! */
 
+#ifdef HAVE_PAN_KMOD_KBASE
+/* kbase has no dma-buf fence, so a compositor can start sampling the dma_heap
+ * BO the moment we attach it.  Rather than blocking the CPU until the queue
+ * drained the frame, publish the last CS target as a sync_file and attach it
+ * to the presented dma-buf, so the compositor's implicit sync does the waiting
+ * for us.  Mirrors panvk_wsi.c's KCPU export path.
+ *
+ * PANFROST_KBASE_NO_SWAP_WAIT=1 skips synchronisation entirely (debug only),
+ * PANFROST_KBASE_SYNC_WAIT=1 forces the old blocking kbase_csf_wait so the two
+ * paths can be A/B compared, and PANFROST_KBASE_LOG_SYNC=1 prints a one-shot
+ * summary of async vs fallback counts.
+ */
+static struct {
+   uint64_t async_ok;
+   uint64_t fallback_cpu_wait;
+   bool reported;
+} kbase_sync_stats;
+
+static void
+panfrost_kbase_log_sync(void)
+{
+   if (!debug_get_bool_option("PANFROST_KBASE_LOG_SYNC", false))
+      return;
+
+   if (kbase_sync_stats.reported)
+      return;
+
+   kbase_sync_stats.reported = true;
+   mesa_logi("panfrost: kbase async sync_file: async_ok=%" PRIu64
+             " fallback_cpu_wait=%" PRIu64 "\n",
+             kbase_sync_stats.async_ok, kbase_sync_stats.fallback_cpu_wait);
+}
+
+static void
+panfrost_kbase_cpu_wait(struct panfrost_context *ctx)
+{
+   int wret = kbase_csf_wait(&ctx->csf.kbase_queue, 1,
+                             &ctx->csf.kbase_last_target, UINT64_MAX);
+   if (wret <= 0 && !(wret < 0 && errno == ECANCELED))
+      mesa_loge("panfrost: kbase swap wait failed (ret=%d, errno=%d)\n",
+                wret, errno);
+}
+
+/* Enqueue a CQS wait on the queue's seqno cell followed by a fence signal, and
+ * hand the resulting sync_file to the dma-buf backing `bo`.  Returns true when
+ * the sync_file was imported, false when the caller must fall back to a CPU
+ * wait. */
+static bool
+panfrost_kbase_async_sync(struct panfrost_context *ctx,
+                          struct panfrost_device *dev, struct panfrost_bo *bo)
+{
+   uint64_t seqno_va = kbase_csf_queue_seqno_va(ctx->csf.kbase_queue);
+   int dmabuf_fd = panfrost_bo_kbase_dmabuf_fd(bo);
+   int sync_fd = -1;
+
+   if (!seqno_va || (seqno_va & 15) || dmabuf_fd < 0 || !dev->kmod.kbase_csf)
+      return false;
+
+   if (!ctx->csf.kbase_kcpu && !ctx->csf.kbase_kcpu_failed) {
+      ctx->csf.kbase_kcpu = kbase_csf_kcpu_create(dev->kmod.kbase_csf);
+      if (!ctx->csf.kbase_kcpu)
+         ctx->csf.kbase_kcpu_failed = true;
+   }
+
+   if (!ctx->csf.kbase_kcpu)
+      return false;
+
+   /* Wait until the CS queue's seqno exceeds target - 1, i.e. until the last
+    * submitted stream has retired. */
+   struct base_cqs_wait_operation_info obj = {
+      .addr = seqno_va,
+      .val = ctx->csf.kbase_last_target - 1,
+      .operation = BASEP_CQS_WAIT_OPERATION_GT,
+      .data_type = BASEP_CQS_DATA_TYPE_U64,
+   };
+   struct base_kcpu_command command = {
+      .type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION,
+      .info.cqs_wait_operation = {
+         .objs = (uint64_t)(uintptr_t)&obj,
+         .nr_objs = 1,
+      },
+   };
+
+   if (kbase_csf_kcpu_enqueue(ctx->csf.kbase_kcpu, &command))
+      return false;
+
+   if (kbase_csf_kcpu_fence_signal(ctx->csf.kbase_kcpu, &sync_fd)) {
+      if (sync_fd >= 0)
+         close(sync_fd);
+      return false;
+   }
+
+   struct dma_buf_import_sync_file import = {
+      .flags = DMA_BUF_SYNC_RW,
+      .fd = sync_fd,
+   };
+   int ret = pan_kmod_ioctl(dmabuf_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &import);
+   close(sync_fd);
+
+   return ret == 0;
+}
+#endif
+
 void
 panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
                unsigned flags)
@@ -71,19 +178,25 @@ panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
    panfrost_flush_all_batches(ctx, "Gallium flush");
 
 #ifdef HAVE_PAN_KMOD_KBASE
-   /* kbase has no dma-buf fence: the compositor can start sampling the
-    * dma_heap BO as soon as we attach it.  Block until the queue drained the
-    * frame so mutter-anland never reads a half-rendered buffer.  This mirrors
-    * panvk's wait_present_before_queue=true.  Set
-    * PANFROST_KBASE_NO_SWAP_WAIT=1 to opt out. */
    if (panfrost_is_kbase(dev) && (flags & PIPE_FLUSH_END_OF_FRAME) &&
        ctx->csf.kbase_queue && ctx->csf.kbase_last_target > 0 &&
        !debug_get_bool_option("PANFROST_KBASE_NO_SWAP_WAIT", false)) {
-      int wret = kbase_csf_wait(&ctx->csf.kbase_queue, 1,
-                                &ctx->csf.kbase_last_target, UINT64_MAX);
-      if (wret <= 0 && !(wret < 0 && errno == ECANCELED))
-         mesa_loge("panfrost: kbase swap wait failed (ret=%d, errno=%d)\n",
-                   wret, errno);
+      bool synced = false;
+
+      if (!debug_get_bool_option("PANFROST_KBASE_SYNC_WAIT", false) &&
+          ctx->kbase_present_bo)
+         synced = panfrost_kbase_async_sync(ctx, dev, ctx->kbase_present_bo);
+
+      if (synced) {
+         kbase_sync_stats.async_ok++;
+      } else {
+         kbase_sync_stats.fallback_cpu_wait++;
+         panfrost_kbase_cpu_wait(ctx);
+      }
+
+      panfrost_kbase_log_sync();
+      panfrost_bo_unreference(ctx->kbase_present_bo);
+      ctx->kbase_present_bo = NULL;
    }
 #endif
 
@@ -658,6 +771,11 @@ panfrost_destroy(struct pipe_context *pipe)
       close(panfrost->in_sync_fd);
       panfrost->in_sync_fd = -1;
    }
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   panfrost_bo_unreference(panfrost->kbase_present_bo);
+   panfrost->kbase_present_bo = NULL;
+#endif
 
    if (!panfrost_is_kbase(dev))
       pan_kmod_sync_destroy(dev->kmod.dev, panfrost->syncobj);
