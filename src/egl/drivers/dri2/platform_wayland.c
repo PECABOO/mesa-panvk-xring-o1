@@ -1789,6 +1789,8 @@ try_damage_buffer(struct dri2_egl_surface *dri2_surf, const EGLint *rects,
    return EGL_TRUE;
 }
 
+static bool dri2_wl_has_kbase_panfrost(const char **out_dev);
+
 static int
 throttle(struct dri2_egl_display *dri2_dpy,
          struct dri2_egl_surface *dri2_surf)
@@ -1920,8 +1922,16 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
    /* If we're not waiting for a frame callback then we'll at least throttle
     * to a sync callback so that we always give a chance for the compositor to
     * handle the commit and send a release event before checking for a free
-    * buffer */
-   if (dri2_surf->throttle_callback == NULL) {
+    * buffer.
+    *
+    * kbase Panfrost with SwapInterval == 0 has already published the frame
+    * through an async sync_file on the dma-buf, so there is nothing to wait
+    * for here: skip the forced wl_display_sync round trip and let
+    * wait_for_free_buffer() alone bound the swap chain, matching
+    * dri2_wl_kopper_swap_buffers(). */
+   if (dri2_surf->throttle_callback == NULL &&
+       !(dri2_surf->base.SwapInterval == 0 &&
+         dri2_wl_has_kbase_panfrost(NULL))) {
       dri2_surf->throttle_callback = wl_display_sync(dri2_surf->wl_dpy_wrapper);
       wl_callback_add_listener(dri2_surf->throttle_callback, &throttle_listener,
                                dri2_surf);

@@ -29,6 +29,11 @@ uint64_t kbase_kmod_bo_gpu_va(struct pan_kmod_bo *bo);
 int kbase_kmod_bo_sync(struct pan_kmod_bo *bo, uint64_t offset, uint64_t size,
                        enum pan_kmod_bo_sync_type type);
 
+/* Borrow the dma-buf fd backing a BO, or -1 if it has none.  The fd stays
+ * owned by the BO: the caller must not close or dup it, and must not use it
+ * after the BO is freed. */
+int kbase_kmod_bo_dmabuf_fd(struct pan_kmod_bo *bo);
+
 struct kbase_kmod_heap;
 struct kbase_kmod_alias;
 

@@ -1251,6 +1251,14 @@ kbase_kmod_bo_gpu_va(struct pan_kmod_bo *bo)
    return container_of(bo, struct kbase_kmod_bo, base)->gpu_va;
 }
 
+int
+kbase_kmod_bo_dmabuf_fd(struct pan_kmod_bo *bo)
+{
+   if (!bo || bo->dev->ops != &kbase_kmod_ops)
+      return -1;
+   return container_of(bo, struct kbase_kmod_bo, base)->dmabuf_fd;
+}
+
 /* Cache maintenance on a BO.
  *
  * NO_MMAP normally means "no CPU mapping to touch", so syncing is pointless.

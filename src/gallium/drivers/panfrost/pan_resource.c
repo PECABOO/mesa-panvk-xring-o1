@@ -537,7 +537,21 @@ panfrost_resource_get_param(struct pipe_screen *pscreen,
 static void
 panfrost_flush_resource(struct pipe_context *pctx, struct pipe_resource *prsc)
 {
-   /* TODO */
+#ifdef HAVE_PAN_KMOD_KBASE
+   struct panfrost_context *ctx = pan_context(pctx);
+   struct panfrost_resource *pres = pan_resource(prsc);
+
+   /* dri_drawable.c calls flush_resource() on the back buffer right before
+    * pipe->flush(..., PIPE_FLUSH_END_OF_FRAME).  Remember the BO so the
+    * end-of-frame flush can attach the async sync_file to its dma-buf.
+    * Taking a reference keeps the BO (and its dmabuf fd) alive across the
+    * flush; panfrost_flush() drops it again. */
+   if (panfrost_is_kbase(pan_device(pctx->screen)) && pres->bo) {
+      panfrost_bo_reference(pres->bo);
+      panfrost_bo_unreference(ctx->kbase_present_bo);
+      ctx->kbase_present_bo = pres->bo;
+   }
+#endif
 }
 
 static inline bool
