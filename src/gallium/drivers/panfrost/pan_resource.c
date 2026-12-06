@@ -918,6 +918,14 @@ panfrost_resource_init_afbc_headers(struct panfrost_resource *pres)
          }
       }
    }
+
+   /* Exportable BOs come from /dev/dma_heap, which is not IO-coherent on this
+    * SoC: the AFBC headers we just zeroed may still sit in dirty CPU cache
+    * lines that the GPU never sees.  Flush them out before the buffer can be
+    * handed to the compositor. */
+   panfrost_bo_kbase_cache_sync(pres->bo, 0, panfrost_bo_size(pres->bo),
+                                PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+
    return 0;
 }
 
@@ -1137,8 +1145,11 @@ panfrost_resource_create_with_modifier(struct pipe_screen *screen,
        * care to map e.g. FBOs which the CPU probably won't touch */
       uint32_t flags = PAN_BO_DELAY_MMAP;
 
-      /* If the resource is never exported, we can make the BO private. */
-      if (template->bind & PIPE_BIND_SHARED)
+      /* If the resource is never exported, we can make the BO private.
+       * SCANOUT/DISPLAY_TARGET buffers are exported as well (WSI creates them
+       * without PIPE_BIND_SHARED), and on kbase an exportable BO must be
+       * allocated from /dev/dma_heap, so they need PAN_BO_SHAREABLE too. */
+      if (template->bind & PAN_BIND_SHARED_MASK)
          flags |= PAN_BO_SHAREABLE;
 
       char *res_label =
