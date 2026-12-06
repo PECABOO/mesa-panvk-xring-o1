@@ -2597,6 +2597,32 @@ dri2_wl_add_configs_for_visuals(_EGLDisplay *disp)
    }
 }
 
+/* XRING O1 native Panfrost over kbase: the device node is /dev/mali0 and there
+ * is no renderD* node, so neither the dma-buf feedback nor wl_drm can hand us a
+ * usable DRM fd.  Detect the kbase bring-up configuration (same contract as
+ * platform_surfaceless.c) so that we can substitute /dev/mali0 ourselves and
+ * present buffers through zwp_linux_dmabuf_v1 instead of falling back to
+ * wl_shm. */
+static bool
+dri2_wl_has_kbase_panfrost(const char **out_dev)
+{
+   const char *kbase_dev = getenv("PANFROST_KBASE_DEVICE");
+   if (!kbase_dev)
+      kbase_dev = getenv("PANVK_KBASE_DEVICE");
+
+   if (!kbase_dev || !*kbase_dev)
+      return false;
+
+   const char *override = getenv("MESA_LOADER_DRIVER_OVERRIDE");
+   if (!override || strcmp(override, "panfrost") != 0)
+      return false;
+
+   if (out_dev)
+      *out_dev = kbase_dev;
+
+   return true;
+}
+
 static bool
 dri2_initialize_wayland_drm_extensions(struct dri2_egl_display *dri2_dpy)
 {
@@ -2625,6 +2651,12 @@ dri2_initialize_wayland_drm_extensions(struct dri2_egl_display *dri2_dpy)
    /* We couldn't retrieve a render node from the dma-buf feedback (or the
     * feedback was not advertised at all), so we must fallback to wl_drm. */
    if (dri2_dpy->fd_render_gpu == -1) {
+      /* kbase bring-up: mutter-anland only exposes zwp_linux_dmabuf_v1 and
+       * never wl_drm, so there is nothing to bind here.  The kbase device is
+       * opened by dri2_initialize_wayland_drm() below. */
+      if (dri2_dpy->wl_dmabuf && dri2_wl_has_kbase_panfrost(NULL))
+         return true;
+
       /* wl_drm not advertised by compositor, so can't continue */
       if (dri2_dpy->wl_drm_name == 0)
          return false;
@@ -2683,7 +2715,39 @@ dri2_initialize_wayland_drm(_EGLDisplay *disp)
    if (!dri2_initialize_wayland_drm_extensions(dri2_dpy))
       goto cleanup;
 
-   if (dri2_dpy->fd_render_gpu >= 0) {
+   /* XRING O1 native Panfrost over kbase: /dev/mali0 is not a DRM node, so
+    * none of the DRM probing below (loader_get_user_preferred_fd(),
+    * drmGetNodeTypeFromFd(), loader_get_driver_for_fd()) is valid for it.
+    * Open it directly and mark render and display GPU as the same fd so that
+    * the zero-copy zwp_linux_dmabuf_v1 path is taken instead of a PRIME
+    * linear-copy blit. */
+   const char *kbase_dev = NULL;
+   bool kbase_panfrost = dri2_dpy->fd_render_gpu < 0 &&
+                         dri2_dpy->wl_dmabuf &&
+                         dri2_wl_has_kbase_panfrost(&kbase_dev);
+
+   if (kbase_panfrost) {
+      dri2_dpy->fd_render_gpu = open(kbase_dev, O_RDWR | O_CLOEXEC);
+      if (dri2_dpy->fd_render_gpu < 0) {
+         _eglLog(_EGL_WARNING, "wayland-egl: failed to open kbase device %s: %s",
+                 kbase_dev, strerror(errno));
+         _eglError(EGL_BAD_ALLOC, "wayland-egl: failed to open kbase device");
+         goto cleanup;
+      }
+
+      /* Critical: render and display GPU must be the very same fd, otherwise
+       * get_back_bo() allocates a linear copy and blits on every swap. */
+      dri2_dpy->fd_display_gpu = dri2_dpy->fd_render_gpu;
+      dri2_dpy->is_render_node = false;
+      dri2_dpy->driver_name = strdup("panfrost");
+      free(dri2_dpy->device_name);
+      dri2_dpy->device_name = strdup(kbase_dev);
+      if (!dri2_dpy->driver_name || !dri2_dpy->device_name) {
+         _eglError(EGL_BAD_ALLOC, "wayland-egl: failed to allocate kbase "
+                                  "driver/device name");
+         goto cleanup;
+      }
+   } else if (dri2_dpy->fd_render_gpu >= 0) {
       loader_get_user_preferred_fd(&dri2_dpy->fd_render_gpu,
                                    &dri2_dpy->fd_display_gpu);
 
@@ -2706,10 +2770,12 @@ dri2_initialize_wayland_drm(_EGLDisplay *disp)
          drmGetNodeTypeFromFd(dri2_dpy->fd_render_gpu) == DRM_NODE_RENDER;
    }
 
-   if (disp->Options.Zink)
-      dri2_dpy->driver_name = strdup("zink");
-   else if (dri2_dpy->fd_render_gpu >= 0)
-      dri2_dpy->driver_name = loader_get_driver_for_fd(dri2_dpy->fd_render_gpu);
+   if (!kbase_panfrost) {
+      if (disp->Options.Zink)
+         dri2_dpy->driver_name = strdup("zink");
+      else if (dri2_dpy->fd_render_gpu >= 0)
+         dri2_dpy->driver_name = loader_get_driver_for_fd(dri2_dpy->fd_render_gpu);
+   }
    if (dri2_dpy->driver_name == NULL) {
       _eglError(EGL_BAD_ALLOC, "DRI2: failed to get driver name");
       goto cleanup;
@@ -2726,7 +2792,11 @@ dri2_initialize_wayland_drm(_EGLDisplay *disp)
    if (!dri2_create_screen(disp))
       goto cleanup;
 
-   if (!dri2_setup_device(disp, dri2_dpy->kopper && dri2_dpy->fd_render_gpu < 0)) {
+   /* kbase fd is not a DRM node, so drmGetDevice2() would fail; pass
+    * software=true to bypass the DRM device lookup, matching
+    * platform_surfaceless.c. */
+   if (!dri2_setup_device(disp, kbase_panfrost ||
+                          (dri2_dpy->kopper && dri2_dpy->fd_render_gpu < 0))) {
       _eglError(EGL_NOT_INITIALIZED, "DRI2: failed to setup EGLDevice");
       goto cleanup;
    }

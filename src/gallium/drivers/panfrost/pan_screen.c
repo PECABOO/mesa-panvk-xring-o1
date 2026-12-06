@@ -687,6 +687,16 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
 
    struct panfrost_device *dev = &screen->dev;
 
+   /* On the kbase backend u_init_pipe_screen_caps() issued DRM_IOCTL_GET_CAP on
+    * /dev/mali0, which the mali driver does not implement (it logs "Unknown
+    * ioctl 0xc010640c" and leaves caps->dmabuf at 0).  kbase has no dma-buf
+    * exporter of its own, but exportable BOs are allocated from
+    * /dev/dma_heap/system, so both import and export are genuinely supported
+    * and must be advertised explicitly to unlock
+    * EGL_EXT_image_dma_buf_import / EGL_MESA_image_dma_buf_export. */
+   if (panfrost_is_kbase(dev))
+      caps->dmabuf = DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT;
+
    /* Our GL 3.x implementation is WIP */
    bool is_gl3 = dev->debug & PAN_DBG_GL3;
 

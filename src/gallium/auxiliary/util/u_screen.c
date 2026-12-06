@@ -34,7 +34,32 @@
 #include "util/macros.h"
 
 #ifdef HAVE_LIBDRM
+#include <sys/sysmacros.h>
 #include <xf86drm.h>
+#endif
+
+#ifdef HAVE_LIBDRM
+/* Returns true if fd refers to a DRM device node (major 226).  Used to avoid
+ * issuing DRM ioctls on non-DRM fds handed out by winsys backends such as
+ * kbase (/dev/mali0), which would otherwise spam the kernel log with
+ * "Unknown ioctl" messages. */
+#ifndef DRM_MAJOR
+#define DRM_MAJOR 226
+#endif
+
+static bool
+u_screen_fd_is_drm_node(int fd)
+{
+   struct stat stat;
+
+   if (fstat(fd, &stat) == -1)
+      return false;
+
+   if (!S_ISCHR(stat.st_mode))
+      return false;
+
+   return major(stat.st_rdev) == DRM_MAJOR;
+}
 #endif
 
 void
@@ -179,7 +204,12 @@ u_init_pipe_screen_caps(struct pipe_screen *pscreen, int accel)
    if (pscreen->get_screen_fd) {
       uint64_t cap;
       int fd = pscreen->get_screen_fd(pscreen);
-      if (fd != -1 && (drmGetCap(fd, DRM_CAP_PRIME, &cap) == 0))
+      /* Only query DRM_CAP_PRIME on a real DRM node.  Some backends (kbase on
+       * Mali) hand out a non-DRM character device such as /dev/mali0, where
+       * DRM_IOCTL_GET_CAP is unknown and the kernel logs
+       * "Unknown ioctl 0xc010640c nr:12" for every screen creation. */
+      if (fd != -1 && u_screen_fd_is_drm_node(fd) &&
+          (drmGetCap(fd, DRM_CAP_PRIME, &cap) == 0))
          caps->dmabuf = cap;
    }
 #endif

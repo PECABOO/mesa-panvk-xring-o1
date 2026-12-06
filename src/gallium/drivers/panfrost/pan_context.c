@@ -71,6 +71,23 @@ panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
    /* Submit all pending jobs */
    panfrost_flush_all_batches(ctx, "Gallium flush");
 
+#ifdef HAVE_PAN_KMOD_KBASE
+   /* kbase has no dma-buf fence: the compositor can start sampling the
+    * dma_heap BO as soon as we attach it.  Block until the queue drained the
+    * frame so mutter-anland never reads a half-rendered buffer.  This mirrors
+    * panvk's wait_present_before_queue=true.  Set
+    * PANFROST_KBASE_NO_SWAP_WAIT=1 to opt out. */
+   if (panfrost_is_kbase(dev) && (flags & PIPE_FLUSH_END_OF_FRAME) &&
+       ctx->csf.kbase_queue && ctx->csf.kbase_last_target > 0 &&
+       !debug_get_bool_option("PANFROST_KBASE_NO_SWAP_WAIT", false)) {
+      int wret = kbase_csf_wait(&ctx->csf.kbase_queue, 1,
+                                &ctx->csf.kbase_last_target, UINT64_MAX);
+      if (wret <= 0 && !(wret < 0 && errno == ECANCELED))
+         mesa_loge("panfrost: kbase swap wait failed (ret=%d, errno=%d)\n",
+                   wret, errno);
+   }
+#endif
+
    if (fence) {
       struct pipe_fence_handle *f = panfrost_fence_create(ctx);
       pipe->screen->fence_reference(pipe->screen, fence, NULL);
