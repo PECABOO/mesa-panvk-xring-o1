@@ -10,6 +10,8 @@
 struct panfrost_context;
 #ifdef HAVE_PAN_KMOD_KBASE
 struct kbase_csf_queue;
+
+bool panfrost_kbase_sync_fd_enabled(void);
 #endif
 
 struct pipe_fence_handle {
@@ -19,6 +21,7 @@ struct pipe_fence_handle {
 #ifdef HAVE_PAN_KMOD_KBASE
    struct kbase_csf_queue *kbase_queue;
    uint64_t kbase_target;
+   int kbase_sync_fd;
 #endif
 };
 

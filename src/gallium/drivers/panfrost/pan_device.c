@@ -63,6 +63,7 @@ panfrost_open_device(void *memctx, int fd, struct panfrost_device *dev)
       dev->kmod.kbase_csf = kbase_csf_context_create(dev->kmod.dev);
       if (!dev->kmod.kbase_csf)
          goto err_free_kmod_dev;
+      mtx_init(&dev->kbase_fence_lock, mtx_plain);
       if (kbase_csf_context_get_csif(dev->kmod.kbase_csf, &dev->kmod.kbase_csif))
          goto err_free_kmod_dev;
       dev->kmod.vm = kbase_csf_context_vm(dev->kmod.kbase_csf);
@@ -174,6 +175,11 @@ err_free_kmod_dev:
       dev->kmod.kbase_dvfs = NULL;
    }
    if (dev->kmod.kbase_csf) {
+      kbase_csf_kcpu_destroy(dev->kbase_fence_pending_kcpu);
+      kbase_csf_kcpu_destroy(dev->kbase_fence_immediate_kcpu);
+      dev->kbase_fence_pending_kcpu = NULL;
+      dev->kbase_fence_immediate_kcpu = NULL;
+      mtx_destroy(&dev->kbase_fence_lock);
       kbase_csf_context_unref(dev->kmod.kbase_csf);
       dev->kmod.kbase_csf = NULL;
       dev->kmod.vm = NULL;
@@ -211,6 +217,11 @@ panfrost_close_device(struct panfrost_device *dev)
       dev->kmod.kbase_dvfs = NULL;
    }
    if (dev->kmod.kbase_csf) {
+      kbase_csf_kcpu_destroy(dev->kbase_fence_pending_kcpu);
+      kbase_csf_kcpu_destroy(dev->kbase_fence_immediate_kcpu);
+      dev->kbase_fence_pending_kcpu = NULL;
+      dev->kbase_fence_immediate_kcpu = NULL;
+      mtx_destroy(&dev->kbase_fence_lock);
       kbase_csf_context_unref(dev->kmod.kbase_csf);
       dev->kmod.kbase_csf = NULL;
       dev->kmod.vm = NULL;

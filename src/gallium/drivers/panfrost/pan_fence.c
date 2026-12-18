@@ -12,11 +12,26 @@
 #include "pan_context.h"
 #include "pan_screen.h"
 
+#include <limits.h>
+#include <unistd.h>
+
+#include "util/libsync.h"
+#include "util/os_file.h"
 #include "util/os_time.h"
+#include "util/u_debug.h"
 #include "util/u_inlines.h"
 #include "kmod/pan_kmod.h"
 #ifdef HAVE_PAN_KMOD_KBASE
 #include "kmod/kbase_csf.h"
+#include "drm-uapi/mali_kbase_ioctl.h"
+#endif
+
+#ifdef HAVE_PAN_KMOD_KBASE
+bool
+panfrost_kbase_sync_fd_enabled(void)
+{
+   return debug_get_bool_option("PANFROST_KBASE_SYNC_FD", true);
+}
 #endif
 
 void
@@ -30,6 +45,10 @@ panfrost_fence_reference(struct pipe_screen *pscreen,
    if (pipe_reference(&old->reference, &fence->reference)) {
 #ifdef HAVE_PAN_KMOD_KBASE
       if (panfrost_is_kbase(dev)) {
+         if (old->kbase_sync_fd >= 0) {
+            close(old->kbase_sync_fd);
+            old->kbase_sync_fd = -1;
+         }
          if (old->kbase_queue)
             kbase_csf_queue_unref(old->kbase_queue);
       } else
@@ -56,6 +75,26 @@ panfrost_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
 #ifdef HAVE_PAN_KMOD_KBASE
    if (panfrost_is_kbase(dev)) {
       if (!fence->kbase_queue || !fence->kbase_target) {
+         if (fence->kbase_sync_fd >= 0) {
+            int timeout_ms;
+
+            if (timeout == 0)
+               timeout_ms = 0;
+            else if (timeout == OS_TIMEOUT_INFINITE)
+               timeout_ms = -1;
+            else {
+               uint64_t ms = (timeout + 999999) / 1000000;
+
+               timeout_ms = ms > (uint64_t)INT_MAX ? INT_MAX : (int)ms;
+            }
+
+            if (sync_wait(fence->kbase_sync_fd, timeout_ms))
+               return false;
+
+            fence->signaled = true;
+            return true;
+         }
+
          fence->signaled = true;
          return true;
       }
@@ -93,8 +132,78 @@ panfrost_fence_get_fd(struct pipe_screen *screen, struct pipe_fence_handle *f)
    int fd = -1;
 
 #ifdef HAVE_PAN_KMOD_KBASE
-   if (panfrost_is_kbase(dev))
-      return -1;
+   if (panfrost_is_kbase(dev)) {
+      if (!panfrost_kbase_sync_fd_enabled())
+         return -1;
+
+      mtx_lock(&dev->kbase_fence_lock);
+
+      if (f->kbase_sync_fd >= 0) {
+         fd = os_dupfd_cloexec(f->kbase_sync_fd);
+         mtx_unlock(&dev->kbase_fence_lock);
+         return fd;
+      }
+
+      if (dev->kbase_fence_kcpu_failed || !dev->kmod.kbase_csf) {
+         mtx_unlock(&dev->kbase_fence_lock);
+         return -1;
+      }
+
+      bool need_wait = !f->signaled && f->kbase_queue && f->kbase_target > 0;
+      struct kbase_csf_kcpu **kcpu = need_wait ? &dev->kbase_fence_pending_kcpu
+                                               : &dev->kbase_fence_immediate_kcpu;
+
+      if (!*kcpu) {
+         *kcpu = kbase_csf_kcpu_create(dev->kmod.kbase_csf);
+         if (!*kcpu) {
+            dev->kbase_fence_kcpu_failed = true;
+            mtx_unlock(&dev->kbase_fence_lock);
+            return -1;
+         }
+      }
+
+      int sync_fd = -1;
+
+      if (need_wait) {
+         uint64_t seqno_va = kbase_csf_queue_seqno_va(f->kbase_queue);
+
+         if (!seqno_va || (seqno_va & 15)) {
+            mtx_unlock(&dev->kbase_fence_lock);
+            return -1;
+         }
+
+         struct base_cqs_wait_operation_info obj = {
+            .addr = seqno_va,
+            .val = f->kbase_target - 1,
+            .operation = BASEP_CQS_WAIT_OPERATION_GT,
+            .data_type = BASEP_CQS_DATA_TYPE_U64,
+         };
+         struct base_kcpu_command command = {
+            .type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION,
+            .info.cqs_wait_operation = {
+               .objs = (uint64_t)(uintptr_t)&obj,
+               .nr_objs = 1,
+            },
+         };
+
+         if (kbase_csf_kcpu_enqueue(*kcpu, &command)) {
+            mtx_unlock(&dev->kbase_fence_lock);
+            return -1;
+         }
+      }
+
+      if (kbase_csf_kcpu_fence_signal(*kcpu, &sync_fd)) {
+         if (sync_fd >= 0)
+            close(sync_fd);
+         mtx_unlock(&dev->kbase_fence_lock);
+         return -1;
+      }
+
+      f->kbase_sync_fd = sync_fd;
+      fd = os_dupfd_cloexec(sync_fd);
+      mtx_unlock(&dev->kbase_fence_lock);
+      return fd;
+   }
 #endif
 
    pan_kmod_sync_export_file(dev->kmod.dev, f->syncobj, &fd);
@@ -111,6 +220,25 @@ panfrost_fence_from_fd(struct panfrost_context *ctx, int fd,
    struct pipe_fence_handle *f = calloc(1, sizeof(*f));
    if (!f)
       return NULL;
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (panfrost_is_kbase(dev)) {
+      if (type != PIPE_FD_TYPE_NATIVE_SYNC || fd < 0) {
+         mesa_loge("panfrost: unsupported fence FD import on kbase (type=%d, fd=%d)\n",
+                   type, fd);
+         goto err_free_fence;
+      }
+
+      f->kbase_sync_fd = os_dupfd_cloexec(fd);
+      if (f->kbase_sync_fd < 0) {
+         mesa_loge("panfrost: dup imported sync FD failed (errno=%d)\n", errno);
+         goto err_free_fence;
+      }
+
+      pipe_reference_init(&f->reference, 1);
+      return f;
+   }
+#endif
 
    if (type == PIPE_FD_TYPE_NATIVE_SYNC) {
       ret = pan_kmod_sync_create(dev->kmod.dev, 0, &f->syncobj);
@@ -164,6 +292,7 @@ panfrost_fence_create(struct panfrost_context *ctx)
       } else {
          f->signaled = true;
       }
+      f->kbase_sync_fd = -1;
 
       return f;
    }
