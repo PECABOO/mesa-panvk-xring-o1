@@ -1110,6 +1110,57 @@ test_group_create_112_enotty_cache(void)
 }
 
 static void
+test_group_create_112_skip_16core_and_override(void)
+{
+   /* XRING O1 (16-core G925, raw_gpu_id 0xd8300015, shader_present 0x5770677)
+    * skips the 112-byte ioctl and goes straight to _1_18 without kernel noise. */
+   unsetenv("PANVK_KBASE_CSG_CREATE_1_18");
+   reset_fake();
+   uapi_minor = 30;
+   raw_gpu_id = 0xd8300015;
+   raw_shader_present = 0x5770677;
+   make_props();
+   struct pan_kmod_dev *dev = NULL;
+   struct kbase_csf_context *ctx = create_context(&dev);
+   check(ctx);
+   struct kbase_csf_group *g =
+      kbase_csf_group_create(ctx, 2, 1, true, 0x1000);
+   check(g && group_create_112_calls == 0 && group_create_calls == 1);
+   check(group_request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18);
+   check(last_group_csi_handlers == BASE_CSF_TILER_OOM_EXCEPTION_FLAG);
+   check(last_group_dvs_buf == 0x1000);
+   kbase_csf_group_unref(g);
+   finish_context(ctx, dev);
+
+   /* Explicit env override =0 forces the 112-byte probe even on 16-core; =1 skips it. */
+   setenv("PANVK_KBASE_CSG_CREATE_1_18", "0", 1);
+   reset_fake();
+   uapi_minor = 30;
+   raw_gpu_id = 0xd8300015;
+   raw_shader_present = 0x5770677;
+   make_props();
+   ctx = create_context(&dev);
+   check(ctx);
+   g = kbase_csf_group_create(ctx, 1, 1, false, 0);
+   check(g && group_create_112_calls == 1 &&
+         group_request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_35);
+   kbase_csf_group_unref(g);
+   finish_context(ctx, dev);
+
+   setenv("PANVK_KBASE_CSG_CREATE_1_18", "1", 1);
+   reset_fake();
+   uapi_minor = 30;
+   ctx = create_context(&dev);
+   check(ctx);
+   g = kbase_csf_group_create(ctx, 1, 1, false, 0);
+   check(g && group_create_112_calls == 0 &&
+         group_request == KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18);
+   kbase_csf_group_unref(g);
+   finish_context(ctx, dev);
+   unsetenv("PANVK_KBASE_CSG_CREATE_1_18");
+}
+
+static void
 test_group_create_current_and_fallback(void)
 {
    reset_fake();
@@ -1246,6 +1297,7 @@ int main(void)
    test_shared_group();
    test_shared_group_user_io_offsets();
    test_group_create_112_enotty_cache();
+   test_group_create_112_skip_16core_and_override();
    test_group_create_current_and_fallback();
    test_group_create_118_enotty_fallback();
    test_group_create_older_uapi();
