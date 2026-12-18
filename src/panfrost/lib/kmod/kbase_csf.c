@@ -23,6 +23,7 @@
 #include "kbase_csf.h"
 #include "kbase_kmod.h"
 #include "pan_kmod.h"
+#include "pan_model.h"
 #include "util/bitscan.h"
 #include "util/macros.h"
 #include "util/u_atomic.h"
@@ -99,6 +100,27 @@ struct kbase_csf_queue {
 
 static void diag_ring_alloc(const struct kbase_csf_queue *q);
 static void group_unref_locked(struct kbase_csf_group *group);
+
+static bool
+kbase_csf_should_try_group_create_112(const struct kbase_csf_context *ctx)
+{
+   if (!pan_kmod_driver_version_at_least(&ctx->dev->driver, 1, 25))
+      return false;
+   if (atomic_load_explicit(&ctx->csg_create_112_unsupported,
+                            memory_order_relaxed))
+      return false;
+
+   const char *env = getenv("PANVK_KBASE_CSG_CREATE_1_18");
+   if (env && *env)
+      return strcmp(env, "0") == 0;
+
+   const struct pan_kmod_dev *dev = ctx->dev;
+   if (pan_prod_id(dev->props.gpu_id) == PAN_PROD_ID(13, 8, 0) &&
+       util_bitcount64(dev->props.shader_present) == 16)
+      return false;
+
+   return true;
+}
 
 static bool
 ctx_is_lost(struct kbase_csf_context *ctx)
@@ -621,9 +643,7 @@ kbase_csg_create(struct kbase_csf_context *ctx, uint32_t stream_count,
       atomic_store_explicit(&ctx->csg_create_current_unsupported, true,
                             memory_order_relaxed);
    }
-   if (pan_kmod_driver_version_at_least(driver, 1, 25) &&
-       !atomic_load_explicit(&ctx->csg_create_112_unsupported,
-                             memory_order_relaxed)) {
+   if (kbase_csf_should_try_group_create_112(ctx)) {
       union kbase_ioctl_cs_queue_group_create_1_35 req = {
          .in = {
             .tiler_mask = 1,
