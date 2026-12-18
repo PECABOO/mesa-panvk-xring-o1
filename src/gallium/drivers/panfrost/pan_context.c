@@ -1329,6 +1329,11 @@ panfrost_fence_server_sync(struct pipe_context *pctx,
          if (ret <= 0)
             mesa_loge("panfrost: kbase fence_server_sync wait failed (ret=%d, errno=%d)\n",
                       ret, errno);
+      } else if (f && f->kbase_sync_fd >= 0) {
+         ret = sync_accumulate("panfrost", &ctx->in_sync_fd, f->kbase_sync_fd);
+         if (ret)
+            mesa_loge("panfrost: kbase fence_server_sync accumulate failed (errno=%d)\n",
+                      errno);
       }
       return;
    }

@@ -930,7 +930,9 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
    caps->supported_prim_modes =
    caps->supported_prim_modes_with_restart = modes;
 
-   caps->native_fence_fd = !panfrost_is_kbase(dev);
+   caps->native_fence_fd =
+      !panfrost_is_kbase(dev) ||
+      (dev->kmod.kbase_csf && panfrost_kbase_sync_fd_enabled());
 #ifdef HAVE_PAN_KMOD_KBASE
    if (panfrost_is_kbase(dev))
       caps->dmabuf = DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT;

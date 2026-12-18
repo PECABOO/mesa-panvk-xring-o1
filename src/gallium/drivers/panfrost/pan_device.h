@@ -11,6 +11,7 @@
 
 #include <xf86drm.h>
 #include "renderonly/renderonly.h"
+#include "c11/threads.h"
 #include "util/bitset.h"
 #include "util/list.h"
 #include "util/sparse_array.h"
@@ -64,6 +65,7 @@ extern "C" {
 struct panfrost_precomp_cache;
 #ifdef HAVE_PAN_KMOD_KBASE
 struct kbase_csf_context;
+struct kbase_csf_kcpu;
 struct panvk_kbase_dvfs_state;
 #endif
 
@@ -172,6 +174,13 @@ struct panfrost_device {
    struct panfrost_bo *sample_positions;
 
    struct panfrost_precomp_cache *precomp_cache;
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   mtx_t kbase_fence_lock;
+   struct kbase_csf_kcpu *kbase_fence_pending_kcpu;
+   struct kbase_csf_kcpu *kbase_fence_immediate_kcpu;
+   bool kbase_fence_kcpu_failed;
+#endif
 };
 
 static inline bool
