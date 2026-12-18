@@ -107,12 +107,16 @@ static unsigned call_log[4096], call_log_count;
 enum { LOG_SYNC = 1, LOG_KICK = 2, LOG_QUEUE_TERM = 3, LOG_GROUP_TERM = 4 };
 
 static unsigned kcpu_create_calls, kcpu_delete_calls, kcpu_enqueue_calls;
-static bool fail_kcpu_create, fail_kcpu_enqueue;
+static bool fail_kcpu_create, fail_kcpu_enqueue, fail_kcpu_batch;
 static uint8_t kcpu_id = 3;
 static uint8_t last_kcpu_type;
 static uint64_t last_cqs_addr;
 static uint32_t last_cqs_val;
 static int kcpu_fence_fd = 99;
+static unsigned last_kcpu_nr, kcpu_batch_attempts, kcpu_type_history_count;
+static uint8_t kcpu_type_history[32];
+static uint64_t last_wait_op_addr, last_wait_op_val;
+static uint8_t last_wait_op_operation, last_wait_op_data_type;
 
 static void
 put_le(uint8_t *dst, uint64_t value, unsigned size)
@@ -176,9 +180,13 @@ reset_fake(void)
    user_io_count = 0; check_batch_inserts = false;
    call_log_count = 0; make_props();
    kcpu_create_calls = kcpu_delete_calls = kcpu_enqueue_calls = 0;
-   fail_kcpu_create = fail_kcpu_enqueue = false;
+   fail_kcpu_create = fail_kcpu_enqueue = fail_kcpu_batch = false;
    kcpu_id = 3; last_kcpu_type = 0; last_cqs_addr = 0; last_cqs_val = 0;
    kcpu_fence_fd = 99;
+   last_kcpu_nr = kcpu_batch_attempts = kcpu_type_history_count = 0;
+   memset(kcpu_type_history, 0, sizeof(kcpu_type_history));
+   last_wait_op_addr = 0; last_wait_op_val = 0;
+   last_wait_op_operation = 0; last_wait_op_data_type = 0;
 }
 static void *test_zalloc(const struct pan_kmod_allocator *a, size_t s, bool t) { return calloc(1, s); }
 static void test_free(const struct pan_kmod_allocator *a, void *p) { free(p); }
@@ -389,19 +397,36 @@ __wrap_ioctl(int fd, unsigned long request, ...)
    if (request == KBASE_IOCTL_KCPU_QUEUE_ENQUEUE) {
       struct kbase_ioctl_kcpu_queue_enqueue *r = arg;
       kcpu_enqueue_calls++;
-      check(r->id == kcpu_id && r->nr_commands == 1 && r->addr);
-      struct base_kcpu_command *cmd = (void *)(uintptr_t)r->addr;
-      last_kcpu_type = cmd->type;
-      if (cmd->type == BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL) {
-         struct base_fence *f = (void *)(uintptr_t)cmd->info.fence.fence;
-         check(f);
-         f->basep.fd = kcpu_fence_fd; f->basep.stream_fd = -1;
-      } else if (cmd->type == BASE_KCPU_COMMAND_TYPE_CQS_WAIT) {
-         struct base_cqs_wait_info *w = (void *)(uintptr_t)cmd->info.cqs_wait.objs;
-         check(w && cmd->info.cqs_wait.nr_objs == 1);
-         last_cqs_addr = w->addr; last_cqs_val = w->val;
-      } else {
-         check(!"unexpected kcpu command type");
+      check(r->id == kcpu_id && r->nr_commands >= 1 && r->nr_commands <= 2 && r->addr);
+      if (r->nr_commands > 1) {
+         kcpu_batch_attempts++;
+         if (fail_kcpu_batch) { errno = EINVAL; return -1; }
+      }
+      struct base_kcpu_command *cmds = (void *)(uintptr_t)r->addr;
+      for (unsigned i = 0; i < r->nr_commands; i++) {
+         struct base_kcpu_command *cmd = &cmds[i];
+         last_kcpu_type = cmd->type;
+         last_kcpu_nr = r->nr_commands;
+         if (kcpu_type_history_count < sizeof(kcpu_type_history))
+            kcpu_type_history[kcpu_type_history_count++] = cmd->type;
+         if (cmd->type == BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL) {
+            struct base_fence *f = (void *)(uintptr_t)cmd->info.fence.fence;
+            check(f);
+            f->basep.fd = kcpu_fence_fd; f->basep.stream_fd = -1;
+         } else if (cmd->type == BASE_KCPU_COMMAND_TYPE_CQS_WAIT) {
+            struct base_cqs_wait_info *w = (void *)(uintptr_t)cmd->info.cqs_wait.objs;
+            check(w && cmd->info.cqs_wait.nr_objs == 1);
+            last_cqs_addr = w->addr; last_cqs_val = w->val;
+         } else if (cmd->type == BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION) {
+            struct base_cqs_wait_operation_info *w =
+               (void *)(uintptr_t)cmd->info.cqs_wait_operation.objs;
+            check(w && cmd->info.cqs_wait_operation.nr_objs == 1);
+            last_wait_op_addr = w->addr; last_wait_op_val = w->val;
+            last_wait_op_operation = w->operation;
+            last_wait_op_data_type = w->data_type;
+         } else {
+            check(!"unexpected kcpu command type");
+         }
       }
       if (fail_kcpu_enqueue) { errno = EINVAL; return -1; }
       return 0;
@@ -1061,6 +1086,117 @@ test_kcpu_cqs_wait(void)
 }
 
 static void
+test_kcpu_batch_wait_op_and_fence_signal(void)
+{
+   reset_fake();
+   struct pan_kmod_dev *dev = NULL;
+   struct kbase_csf_context *ctx = create_context(&dev);
+   check(ctx);
+   struct kbase_csf_kcpu *kcpu = kbase_csf_kcpu_create(ctx);
+   check(kcpu);
+
+   /* Default (PANFROST_KBASE_KCPU_BATCH on): one enqueue carries the wait
+    * operation and the fence signal, in this order. */
+   int fd = -1;
+   check(kbase_csf_kcpu_cqs_wait_operation_and_fence_signal(
+            kcpu, 0x12345000ull, 41, &fd) == 0);
+   check(fd == kcpu_fence_fd);
+   check(kcpu_enqueue_calls == 1 && kcpu_batch_attempts == 1);
+   check(last_kcpu_nr == 2);
+   check(kcpu_type_history_count == 2);
+   check(kcpu_type_history[0] == BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION);
+   check(kcpu_type_history[1] == BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL);
+   check(last_wait_op_addr == 0x12345000ull && last_wait_op_val == 41);
+   check(last_wait_op_operation == BASEP_CQS_WAIT_OPERATION_GT);
+   check(last_wait_op_data_type == BASEP_CQS_DATA_TYPE_U64);
+
+   /* seqno_va == 0: fence signal only, single command, no batch probe. */
+   unsigned prev_history = kcpu_type_history_count;
+   fd = -1;
+   check(kbase_csf_kcpu_cqs_wait_operation_and_fence_signal(kcpu, 0, 0, &fd) == 0);
+   check(fd == kcpu_fence_fd);
+   check(kcpu_enqueue_calls == 2 && kcpu_batch_attempts == 1);
+   check(last_kcpu_nr == 1);
+   check(kcpu_type_history_count == prev_history + 1);
+   check(kcpu_type_history[prev_history] == BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL);
+
+   check(kbase_csf_kcpu_cqs_wait_operation_and_fence_signal(
+            NULL, 0x12345000ull, 41, &fd) == -1 && errno == EINVAL);
+   check(kbase_csf_kcpu_cqs_wait_operation_and_fence_signal(
+            kcpu, 0x12345000ull, 41, NULL) == -1 && errno == EINVAL);
+
+   kbase_csf_kcpu_destroy(kcpu);
+   finish_context(ctx, dev);
+}
+
+static void
+test_kcpu_batch_disabled(void)
+{
+   reset_fake();
+   setenv("PANFROST_KBASE_KCPU_BATCH", "0", 1);
+   struct pan_kmod_dev *dev = NULL;
+   struct kbase_csf_context *ctx = create_context(&dev);
+   check(ctx);
+   struct kbase_csf_kcpu *kcpu = kbase_csf_kcpu_create(ctx);
+   check(kcpu);
+
+   /* Forced dual-enqueue path: two ioctls, wait first, no batch attempt. */
+   int fd = -1;
+   check(kbase_csf_kcpu_cqs_wait_operation_and_fence_signal(
+            kcpu, 0x12345000ull, 41, &fd) == 0);
+   check(fd == kcpu_fence_fd);
+   check(kcpu_enqueue_calls == 2 && kcpu_batch_attempts == 0);
+   check(kcpu_type_history_count == 2);
+   check(kcpu_type_history[0] == BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION);
+   check(kcpu_type_history[1] == BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL);
+
+   unsetenv("PANFROST_KBASE_KCPU_BATCH");
+
+   kbase_csf_kcpu_destroy(kcpu);
+   finish_context(ctx, dev);
+}
+
+static void
+test_kcpu_batch_fallback(void)
+{
+   reset_fake();
+   fail_kcpu_batch = true; /* kernel rejects nr_commands=2 with -EINVAL */
+   struct pan_kmod_dev *dev = NULL;
+   struct kbase_csf_context *ctx = create_context(&dev);
+   check(ctx);
+   struct kbase_csf_kcpu *kcpu = kbase_csf_kcpu_create(ctx);
+   check(kcpu);
+
+   int fd = -1;
+   check(kbase_csf_kcpu_cqs_wait_operation_and_fence_signal(
+            kcpu, 0x12345000ull, 41, &fd) == 0);
+   check(fd == kcpu_fence_fd);
+   /* batch probe (rejected) + wait + signal */
+   check(kcpu_enqueue_calls == 3 && kcpu_batch_attempts == 1);
+   check(kcpu_type_history_count == 2);
+   check(kcpu_type_history[0] == BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION);
+   check(kcpu_type_history[1] == BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL);
+
+   /* The rejection is latched: no further batch probe. */
+   fd = -1;
+   check(kbase_csf_kcpu_cqs_wait_operation_and_fence_signal(
+            kcpu, 0x12345000ull, 41, &fd) == 0);
+   check(fd == kcpu_fence_fd);
+   check(kcpu_enqueue_calls == 5 && kcpu_batch_attempts == 1);
+
+   /* Wait-enqueue failure propagates without exporting a fence. */
+   fail_kcpu_enqueue = true;
+   fd = -1;
+   check(kbase_csf_kcpu_cqs_wait_operation_and_fence_signal(
+            kcpu, 0x12345000ull, 41, &fd) == -1);
+   check(fd == -1);
+   fail_kcpu_enqueue = false;
+
+   kbase_csf_kcpu_destroy(kcpu);
+   finish_context(ctx, dev);
+}
+
+static void
 test_kcpu_create_failure(void)
 {
    reset_fake();
@@ -1311,5 +1447,8 @@ int main(void)
    test_kcpu_create_delete();
    test_kcpu_fence_signal();
    test_kcpu_cqs_wait();
+   test_kcpu_batch_wait_op_and_fence_signal();
+   test_kcpu_batch_disabled();
+   test_kcpu_batch_fallback();
    return 0;
 }

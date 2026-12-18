@@ -164,35 +164,22 @@ panfrost_fence_get_fd(struct pipe_screen *screen, struct pipe_fence_handle *f)
 
       int sync_fd = -1;
 
+      /* The helper chains a CQS wait operation on the queue's seqno cell
+       * before the fence signal when seqno_va is non-zero, batched into a
+       * single KCPU enqueue when the kernel supports it
+       * (PANFROST_KBASE_KCPU_BATCH, default on). */
+      uint64_t seqno_va = 0;
       if (need_wait) {
-         uint64_t seqno_va = kbase_csf_queue_seqno_va(f->kbase_queue);
+         seqno_va = kbase_csf_queue_seqno_va(f->kbase_queue);
 
          if (!seqno_va || (seqno_va & 15)) {
             mtx_unlock(&dev->kbase_fence_lock);
             return -1;
          }
-
-         struct base_cqs_wait_operation_info obj = {
-            .addr = seqno_va,
-            .val = f->kbase_target - 1,
-            .operation = BASEP_CQS_WAIT_OPERATION_GT,
-            .data_type = BASEP_CQS_DATA_TYPE_U64,
-         };
-         struct base_kcpu_command command = {
-            .type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION,
-            .info.cqs_wait_operation = {
-               .objs = (uint64_t)(uintptr_t)&obj,
-               .nr_objs = 1,
-            },
-         };
-
-         if (kbase_csf_kcpu_enqueue(*kcpu, &command)) {
-            mtx_unlock(&dev->kbase_fence_lock);
-            return -1;
-         }
       }
 
-      if (kbase_csf_kcpu_fence_signal(*kcpu, &sync_fd)) {
+      if (kbase_csf_kcpu_cqs_wait_operation_and_fence_signal(
+             *kcpu, seqno_va, f->kbase_target - 1, &sync_fd)) {
          if (sync_fd >= 0)
             close(sync_fd);
          mtx_unlock(&dev->kbase_fence_lock);
