@@ -28,6 +28,7 @@
 #include "kmod/kbase_kmod.h"
 #include "panvk_kbase_dvfs.h"
 #include "util/libsync.h"
+#include "util/u_atomic.h"
 #endif
 
 #if PAN_ARCH < 10
@@ -1340,6 +1341,25 @@ emit_ir_fbd(struct pan_csf_tiler_oom_ctx *ctx, enum pan_rendering_pass pass,
 #endif
 }
 
+/* PANFROST_KBASE_LOG_FAST_BATCH=1 diagnostic: counts the non-OOM fast path
+ * decisions and prints a running summary, so a full-screen 3200x2136 desktop
+ * frame can be confirmed to move from always-skip (2048 ceiling) to hit. */
+static void
+pan_csf_fast_batch_count(bool hit, unsigned fast_fb_limit)
+{
+   static unsigned hits, skips;
+
+   if (!debug_get_bool_option("PANFROST_KBASE_LOG_FAST_BATCH", false))
+      return;
+
+   unsigned seq = hit ? p_atomic_inc_return(&hits) : p_atomic_inc_return(&skips);
+   if (seq % 600u == 1u) {
+      mesa_logi("panfrost: kbase fast batch (ceiling %ux%u): hit=%u skip=%u\n",
+                fast_fb_limit, fast_fb_limit, p_atomic_read_relaxed(&hits),
+                p_atomic_read_relaxed(&skips));
+   }
+}
+
 void
 GENX(csf_emit_fbds)(struct panfrost_batch *batch, struct pan_fb_info *fb,
                     struct pan_tls_info *tls)
@@ -1380,24 +1400,39 @@ GENX(csf_emit_fbds)(struct panfrost_batch *batch, struct pan_fb_info *fb,
 
 #ifdef HAVE_PAN_KMOD_KBASE
    /* Guaranteed non-OOM small batches (<= 8K non-indirect vertices, <= 32
-    * draws, <= 2048x2048 FB, >= 8 MiB pre-allocated initial tiler heap) cannot
-    * exhaust the already-committed initial chunks; skip packing 3 redundant
+    * draws, >= 8 MiB pre-allocated initial tiler heap) cannot exhaust the
+    * already-committed initial chunks; skip packing 3 redundant
     * incremental-rendering FBDs + pan_preload_fb and skip the blocking
     * cs_load32(counter) stall before cs_run_fragment.  Point oom_ctx->fbds[]
-    * at the valid primary FBD as defense-in-depth. */
+    * at the valid primary FBD as defense-in-depth.
+    *
+    * The FB size ceiling only bounds the tiler memory footprint through the
+    * tile grid: tiler heap consumption is per-tile headers + per-primitive
+    * polygon list, so with <= 8K vertices and <= 32 draws it scales with the
+    * tile count, not the pixel count.  PANFROST_KBASE_FAST_BATCH_4K (default
+    * on) widens the ceiling from 2048x2048 (4096 tiles of 32x32) to
+    * 4096x4096 (at most 16384 tiles, e.g. 100x67 = 6700 tiles for the
+    * 3200x2136 desktop), still under 4x the previous worst case and far
+    * below the 8 MiB initial heap once chunk_size >= 2 MiB and
+    * initial_chunks >= 4 are guaranteed. */
    struct panfrost_screen *screen = pan_screen(batch->ctx->base.screen);
+   const unsigned fast_fb_limit =
+      debug_get_bool_option("PANFROST_KBASE_FAST_BATCH_4K", true) ? 4096 : 2048;
    if (panfrost_is_kbase(dev) && !batch->csf.has_indirect &&
        batch->csf.vertex_count <= 8192 && batch->draw_count <= 32 &&
-       batch->key.width <= 2048 && batch->key.height <= 2048 &&
        screen->csf_tiler_heap.chunk_size >= (2u << 20) &&
        screen->csf_tiler_heap.initial_chunks >= 4 &&
        !(dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC))) {
-      struct pan_csf_tiler_oom_ctx *oom_ctx = batch->csf.tiler_oom_ctx.cpu;
-      if (oom_ctx) {
-         for (unsigned i = 0; i < PAN_INCREMENTAL_RENDERING_PASS_COUNT; i++)
-            oom_ctx->fbds[i].gpu = batch->framebuffer.gpu;
+      if (batch->key.width <= fast_fb_limit && batch->key.height <= fast_fb_limit) {
+         pan_csf_fast_batch_count(true, fast_fb_limit);
+         struct pan_csf_tiler_oom_ctx *oom_ctx = batch->csf.tiler_oom_ctx.cpu;
+         if (oom_ctx) {
+            for (unsigned i = 0; i < PAN_INCREMENTAL_RENDERING_PASS_COUNT; i++)
+               oom_ctx->fbds[i].gpu = batch->framebuffer.gpu;
+         }
+         return;
       }
-      return;
+      pan_csf_fast_batch_count(false, fast_fb_limit);
    }
 #endif
 

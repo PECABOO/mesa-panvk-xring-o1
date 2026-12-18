@@ -27,6 +27,7 @@
 #include "util/bitscan.h"
 #include "util/macros.h"
 #include "util/u_atomic.h"
+#include "util/u_debug.h"
 
 #define CSF_PAGE_SIZE 4096u
 #define CSF_MAX_GROUPS 256u
@@ -2040,8 +2041,9 @@ kbase_csf_wait(struct kbase_csf_queue *const *queues, uint32_t count,
  * copied out of userspace at enqueue time, so the staging array only needs to
  * live for the duration of the ioctl.
  *
- * The Base interface accepts exactly one command per enqueue; ordering across
- * commands is provided by the queue itself.
+ * Some interfaces accept exactly one command per enqueue, others take a
+ * nr_commands array in a single ioctl (see kbase_csf_kcpu_enqueue_batch);
+ * ordering across commands is always provided by the queue itself.
  */
 struct kbase_csf_kcpu {
    struct kbase_csf_context *ctx;
@@ -2146,4 +2148,137 @@ kbase_csf_kcpu_cqs_wait(struct kbase_csf_kcpu *kcpu, uint64_t addr, uint32_t val
    };
 
    return kbase_csf_kcpu_enqueue(kcpu, &command);
+}
+
+int
+kbase_csf_kcpu_enqueue_batch(struct kbase_csf_kcpu *kcpu,
+                             struct base_kcpu_command *commands,
+                             uint32_t nr_commands)
+{
+   if (!kcpu || !commands || !nr_commands) {
+      errno = EINVAL;
+      return -1;
+   }
+
+   struct kbase_ioctl_kcpu_queue_enqueue req = {
+      .addr = (uint64_t)(uintptr_t)commands,
+      .nr_commands = nr_commands,
+      .id = kcpu->id,
+   };
+
+   return csf_ioctl(kcpu->ctx, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &req);
+}
+
+/* PANFROST_KBASE_KCPU_BATCH=1 (default) lets a CQS wait operation and a fence
+ * signal share one KCPU_QUEUE_ENQUEUE ioctl, halving the per-frame fence
+ * export ioctls.  Kernel support for nr_commands > 1 is probed on first use
+ * and the verdict is latched: a rejected batch (-EINVAL & friends, or an
+ * accepted batch without a synchronously written-back fence fd) degrades to
+ * the proven dual-enqueue path. */
+static struct {
+   atomic_bool unsupported;
+   atomic_uint ok;
+   atomic_uint fallback;
+   atomic_bool reported;
+} kcpu_batch_state;
+
+static bool
+kcpu_batch_enabled(void)
+{
+   /* Not cached: keeps runtime toggles and the host unit tests honest. */
+   return debug_get_bool_option("PANFROST_KBASE_KCPU_BATCH", true);
+}
+
+static void
+kcpu_batch_log(const char *verdict, int err)
+{
+   bool expected = false;
+   if (!atomic_compare_exchange_strong(&kcpu_batch_state.reported, &expected,
+                                       true))
+      return;
+
+   if (err)
+      mesa_logi("panfrost: kbase kcpu batch enqueue: fallback (%s errno=%d), "
+                "using dual enqueue\n", verdict, err);
+   else
+      mesa_logi("panfrost: kbase kcpu batch enqueue: %s\n", verdict);
+}
+
+int
+kbase_csf_kcpu_cqs_wait_operation_and_fence_signal(struct kbase_csf_kcpu *kcpu,
+                                                   uint64_t seqno_va,
+                                                   uint64_t seqno_val, int *fd)
+{
+   if (!kcpu || !fd) {
+      errno = EINVAL;
+      return -1;
+   }
+
+   const bool need_wait = seqno_va != 0;
+
+   if (need_wait) {
+      struct base_cqs_wait_operation_info wait = {
+         .addr = seqno_va,
+         .val = seqno_val,
+         .operation = BASEP_CQS_WAIT_OPERATION_GT,
+         .data_type = BASEP_CQS_DATA_TYPE_U64,
+      };
+      struct base_fence fence = {.basep.fd = -1, .basep.stream_fd = -1};
+      struct base_kcpu_command cmds[2] = {
+         {
+            .type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION,
+            .info.cqs_wait_operation = {
+               .objs = (uint64_t)(uintptr_t)&wait,
+               .nr_objs = 1,
+            },
+         },
+         {
+            .type = BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL,
+            .info.fence.fence = (uint64_t)(uintptr_t)&fence,
+         },
+      };
+
+      if (kcpu_batch_enabled() &&
+          !atomic_load_explicit(&kcpu_batch_state.unsupported,
+                                memory_order_relaxed)) {
+         if (kbase_csf_kcpu_enqueue_batch(kcpu, cmds, 2) == 0) {
+            if (fence.basep.fd >= 0) {
+               p_atomic_inc(&kcpu_batch_state.ok);
+               kcpu_batch_log("batch_ok (nr=2)", 0);
+               *fd = fence.basep.fd;
+               return 0;
+            }
+
+            /* Accepted but no fence fd written back: this kernel does not
+             * implement multi-command batches with the synchronous fd
+             * write-back the callers rely on. */
+            atomic_store(&kcpu_batch_state.unsupported, true);
+            kcpu_batch_log("accepted but no fence fd", EPROTO);
+         } else {
+            int err = errno;
+
+            /* A pre-execution rejection is safe to retry command by command;
+             * any other failure may have already run part of the batch. */
+            switch (err) {
+            case EINVAL:
+            case ENOTTY:
+            case EOPNOTSUPP:
+            case ENOSYS:
+               atomic_store(&kcpu_batch_state.unsupported, true);
+               kcpu_batch_log("kernel rejected nr_commands=2", err);
+               break;
+            default:
+               errno = err;
+               return -1;
+            }
+         }
+         p_atomic_inc(&kcpu_batch_state.fallback);
+      }
+
+      /* Fallback (P0 path): two separate enqueues, wait first. */
+      if (kbase_csf_kcpu_enqueue(kcpu, &cmds[0]))
+         return -1;
+   }
+
+   return kbase_csf_kcpu_fence_signal(kcpu, fd);
 }

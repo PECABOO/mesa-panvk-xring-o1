@@ -120,24 +120,13 @@ panfrost_kbase_async_sync(struct panfrost_context *ctx,
    if (!ctx->csf.kbase_kcpu)
       return false;
 
-   struct base_cqs_wait_operation_info obj = {
-      .addr = seqno_va,
-      .val = ctx->csf.kbase_last_target - 1,
-      .operation = BASEP_CQS_WAIT_OPERATION_GT,
-      .data_type = BASEP_CQS_DATA_TYPE_U64,
-   };
-   struct base_kcpu_command command = {
-      .type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION,
-      .info.cqs_wait_operation = {
-         .objs = (uint64_t)(uintptr_t)&obj,
-         .nr_objs = 1,
-      },
-   };
-
-   if (kbase_csf_kcpu_enqueue(ctx->csf.kbase_kcpu, &command))
-      return false;
-
-   if (kbase_csf_kcpu_fence_signal(ctx->csf.kbase_kcpu, &sync_fd)) {
+   /* Wait until the CS queue's seqno exceeds target - 1, i.e. until the last
+    * submitted stream has retired; the helper chains the fence signal behind
+    * the wait, batched into a single KCPU enqueue when the kernel supports it
+    * (PANFROST_KBASE_KCPU_BATCH, default on). */
+   if (kbase_csf_kcpu_cqs_wait_operation_and_fence_signal(
+          ctx->csf.kbase_kcpu, seqno_va, ctx->csf.kbase_last_target - 1,
+          &sync_fd)) {
       if (sync_fd >= 0)
          close(sync_fd);
       return false;

@@ -161,4 +161,30 @@ int kbase_csf_kcpu_fence_signal(struct kbase_csf_kcpu *kcpu, int *fd);
 int kbase_csf_kcpu_cqs_wait(struct kbase_csf_kcpu *kcpu, uint64_t addr,
                             uint32_t val);
 
+/* Enqueue several KCPU commands with a single KBASE_IOCTL_KCPU_QUEUE_ENQUEUE
+ * ioctl.  Commands are executed in array order by the KCPU worker.  Kernel
+ * support is optional: older interfaces accept exactly one command per
+ * enqueue, so callers must be prepared for -EINVAL and degrade to per-command
+ * enqueues (the commands are only copied out of userspace at enqueue time,
+ * and a rejection happens before any command is executed). */
+int kbase_csf_kcpu_enqueue_batch(struct kbase_csf_kcpu *kcpu,
+                                 struct base_kcpu_command *commands,
+                                 uint32_t nr_commands);
+
+/* Combined CQS_WAIT_OPERATION + FENCE_SIGNAL export used by the GL kbase
+ * swap-wait and fence-export paths.  When seqno_va is non-zero, a wait on
+ * *(uint64_t *)seqno_va > seqno_val (GT, U64) is chained before the fence
+ * signal so the exported sync_file only fires once the referenced CS target
+ * retired; with seqno_va == 0 only the fence signal is enqueued.
+ *
+ * Tries the single-ioctl batch first and automatically falls back to the two
+ * separate enqueues when the kernel rejects a multi-command batch (or accepts
+ * it without synchronously writing back a valid fence fd).  The verdict is
+ * latched for the process and logged once.  Controlled by
+ * PANFROST_KBASE_KCPU_BATCH (default on; =0 forces the dual-enqueue path).
+ * On success *fd receives the sync_file descriptor. */
+int kbase_csf_kcpu_cqs_wait_operation_and_fence_signal(
+      struct kbase_csf_kcpu *kcpu, uint64_t seqno_va, uint64_t seqno_val,
+      int *fd);
+
 #endif
