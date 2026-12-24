@@ -1,5 +1,7 @@
 # Mesa PanVK and Panfrost on `mali_kbase`
 
+> **XRING O1 / Mali-G925-Immortalis MC16 (`xring-o1` branch):** Ready-to-build unified PanVK + Native Gallium Panfrost tree with standalone MIT patch stack and build helper — see [`xring-o1/README.md`](xring-o1/README.md).
+
 [简体中文](docs/panvk-kbase/README.zh-CN.md) | [Documentation](docs/panvk-kbase/README.md)
 
 This is an independent fork of Mesa 26.3.0-devel. It adds a `mali_kbase` CSF backend to PanVK, Zink and the native Gallium Panfrost driver, so they can run on Arm's vendor kernel driver (`/dev/mali0`) without the `panthor` DRM driver. The fork targets Debian 13 arm64 (chroot or container) and Termux (Bionic).
