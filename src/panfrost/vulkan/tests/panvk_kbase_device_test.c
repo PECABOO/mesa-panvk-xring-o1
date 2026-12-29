@@ -8,6 +8,7 @@
 #include "panvk_physical_device.h"
 #include "panvk_kbase_sync.h"
 #include "panvk_kbase_timeline.h"
+#include "util/detect_os.h"
 #include "vk_alloc.h"
 
 #include <assert.h>
@@ -367,7 +368,7 @@ test_policy(void)
       .KHR_calibrated_timestamps = true,
       .EXT_calibrated_timestamps = true,
       .EXT_conservative_rasterization = true,
-      .EXT_multisampled_render_to_single_sampled = true,
+      .EXT_multisampled_render_to_single_sampled = DETECT_OS_ANDROID,
       .EXT_rasterization_order_attachment_access = true,
       .ARM_rasterization_order_attachment_access = true,
       .KHR_pipeline_binary = true,
@@ -652,7 +653,7 @@ test_policy(void)
       .shaderDeviceClock = true,
       .shaderFmaFloat16 = true,
       .shaderFmaFloat32 = true,
-      .multisampledRenderToSingleSampled = true,
+      .multisampledRenderToSingleSampled = DETECT_OS_ANDROID,
       .rasterizationOrderColorAttachmentAccess = true,
       .rasterizationOrderDepthAttachmentAccess = true,
       .rasterizationOrderStencilAttachmentAccess = true,
@@ -824,6 +825,39 @@ test_policy(void)
           !features10.vulkanMemoryModel && !features10.descriptorIndexing);
    unsetenv("PANVK_KBASE_EXPERIMENT");
 
+   /* VK_EXT_multisampled_render_to_single_sampled is opt-in on non-Android
+    * hosts and remains tied to the apiVersion1.4 capability level. */
+   unsetenv("PANVK_KBASE_MSRTSS");
+   memset(&ext, 0, sizeof(ext));
+   memset(&features, 0, sizeof(features));
+   panvk_kbase_physical_device_capabilities(&ext, &features);
+   assert(ext.EXT_multisampled_render_to_single_sampled == DETECT_OS_ANDROID &&
+          features.multisampledRenderToSingleSampled == DETECT_OS_ANDROID);
+
+   setenv("PANVK_KBASE_MSRTSS", "1", 1);
+   memset(&ext, 0, sizeof(ext));
+   memset(&features, 0, sizeof(features));
+   panvk_kbase_physical_device_capabilities(&ext, &features);
+   assert(ext.EXT_multisampled_render_to_single_sampled &&
+          features.multisampledRenderToSingleSampled);
+
+   setenv("PANVK_KBASE_MSRTSS", "0", 1);
+   memset(&ext, 0, sizeof(ext));
+   memset(&features, 0, sizeof(features));
+   panvk_kbase_physical_device_capabilities(&ext, &features);
+   assert(!ext.EXT_multisampled_render_to_single_sampled &&
+          !features.multisampledRenderToSingleSampled);
+
+   setenv("PANVK_KBASE_EXPERIMENT", "apiVersion1.3", 1);
+   setenv("PANVK_KBASE_MSRTSS", "1", 1);
+   memset(&ext, 0, sizeof(ext));
+   memset(&features, 0, sizeof(features));
+   panvk_kbase_physical_device_capabilities(&ext, &features);
+   assert(!ext.EXT_multisampled_render_to_single_sampled &&
+          !features.multisampledRenderToSingleSampled);
+   unsetenv("PANVK_KBASE_EXPERIMENT");
+   unsetenv("PANVK_KBASE_MSRTSS");
+
    /* WSI mode toggles: native is default; PANVK_KBASE_WSI_NATIVE=0 withdraws
     * swapchain extensions and features; PANVK_KBASE_WSI_SW=1 opts into SW. */
    assert(panvk_kbase_wsi_mode() == PANVK_KBASE_WSI_NATIVE);
@@ -849,6 +883,7 @@ main(void)
    unsetenv("PANVK_KBASE_WSI_NATIVE");
    unsetenv("PANVK_KBASE_WSI_SW");
    unsetenv("PANVK_KBASE_EXPERIMENT");
+   unsetenv("PANVK_KBASE_MSRTSS");
    test_selection();
    test_open();
    test_enumerate();

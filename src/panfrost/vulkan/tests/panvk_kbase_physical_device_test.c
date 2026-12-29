@@ -8,6 +8,7 @@
 #include "panvk_kbase_sync.h"
 #include "panvk_kbase_timeline.h"
 #include "panvk_entrypoints.h"
+#include "util/detect_os.h"
 #include "vk_alloc.h"
 #include "vk_drm_syncobj.h"
 
@@ -171,6 +172,7 @@ main(void)
    unsetenv("PANVK_KBASE_WSI_NATIVE");
    unsetenv("PANVK_KBASE_WSI_SW");
    unsetenv("PANVK_KBASE_EXPERIMENT");
+   unsetenv("PANVK_KBASE_MSRTSS");
    setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
    setenv("PANVK_KBASE_MTK_BOOST", "0", 1);
    struct panvk_instance instance;
@@ -194,6 +196,10 @@ main(void)
     * the VK_KHR_surface extensions advertised at instance level. */
    assert(device.vk.supported_extensions.KHR_external_memory_fd &&
           device.vk.supported_extensions.KHR_swapchain);
+   assert(device.vk.supported_extensions.EXT_multisampled_render_to_single_sampled ==
+             DETECT_OS_ANDROID &&
+          device.vk.supported_features.multisampledRenderToSingleSampled ==
+             DETECT_OS_ANDROID);
    assert(device.csf.tiler.chunk_size == 2 * 1024 * 1024);
    uint32_t count = 1;
    VkQueueFamilyProperties2 family = {.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2};

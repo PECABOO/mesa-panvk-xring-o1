@@ -13,6 +13,7 @@
 #include "kmod/kbase_kmod.h"
 #include "util/bitscan.h"
 #include "util/log.h"
+#include "util/u_debug.h"
 #include "vk_alloc.h"
 
 #include <errno.h>
@@ -232,6 +233,8 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
    const bool api12 = !rollback_1_0 && !rollback_1_1;
    const bool api13 = api12 && !rollback_1_2;
    const bool api14 = api13 && !rollback_1_3;
+   const bool msrtss_enabled =
+      api14 && debug_get_bool_option("PANVK_KBASE_MSRTSS", DETECT_OS_ANDROID);
    const bool wsi_enabled = panvk_kbase_wsi_mode() != PANVK_KBASE_WSI_DISABLED;
 
    if (extensions) {
@@ -453,7 +456,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       extensions->KHR_calibrated_timestamps = api14;
       extensions->EXT_calibrated_timestamps = api14;
       extensions->EXT_conservative_rasterization = api14;
-      extensions->EXT_multisampled_render_to_single_sampled = api14;
+      extensions->EXT_multisampled_render_to_single_sampled = msrtss_enabled;
       extensions->EXT_rasterization_order_attachment_access = api14;
       extensions->ARM_rasterization_order_attachment_access = api14;
       extensions->KHR_pipeline_binary = api14;
@@ -767,7 +770,7 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
       features->shaderDeviceClock = api14;
       features->shaderFmaFloat16 = api14;
       features->shaderFmaFloat32 = api14;
-      features->multisampledRenderToSingleSampled = api14;
+      features->multisampledRenderToSingleSampled = msrtss_enabled;
       features->rasterizationOrderColorAttachmentAccess = api14;
       features->rasterizationOrderDepthAttachmentAccess = api14;
       features->rasterizationOrderStencilAttachmentAccess = api14;
