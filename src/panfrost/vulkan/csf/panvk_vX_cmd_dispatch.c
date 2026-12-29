@@ -31,6 +31,7 @@
 #include "pan_desc.h"
 #include "pan_encoder.h"
 #include "pan_props.h"
+#include "util/u_debug.h"
 
 #include <vulkan/vulkan_core.h>
 
@@ -203,6 +204,10 @@ panvk_per_arch(cmd_dispatch_prepare_tls)(
       .tls.size = cs->info.tls_size,
       .wls.size = cs->info.wls_size,
    };
+
+   if (debug_get_bool_option("PANVK_KBASE_WLS_PAD", !DETECT_OS_ANDROID) &&
+       tlsinfo.wls.size > 0 && tlsinfo.wls.size <= 4096)
+      tlsinfo.wls.size = pan_wls_adjust_size(tlsinfo.wls.size) * 2;
 
    unsigned core_id_range =
       pan_query_core_id_range(&phys_dev->kmod.dev->props);
