@@ -562,16 +562,26 @@ panfrost_batch_to_fb_info(const struct panfrost_batch *batch,
        * the damage region is "undefined behavior", so we should be safe.
        */
       if (!fb->rts[i].discard) {
-         fb->draw_extent.minx =
+         unsigned dmg_minx =
             MAX2(fb->draw_extent.minx, prsrc->damage.extent.minx);
-         fb->draw_extent.miny =
+         unsigned dmg_miny =
             MAX2(fb->draw_extent.miny, prsrc->damage.extent.miny);
-         fb->draw_extent.maxx =
+         unsigned dmg_maxx =
             MIN2(fb->draw_extent.maxx, prsrc->damage.extent.maxx - 1);
-         fb->draw_extent.maxy =
+         unsigned dmg_maxy =
             MIN2(fb->draw_extent.maxy, prsrc->damage.extent.maxy - 1);
-         assert(fb->draw_extent.minx <= fb->draw_extent.maxx);
-         assert(fb->draw_extent.miny <= fb->draw_extent.maxy);
+
+         /* The KHR_partial_update damage extent may not intersect the batch
+          * draw area (or may be empty).  Only narrow draw_extent when the
+          * intersection is non-empty; in release builds (NDEBUG) the old
+          * assert-only check let an inverted extent reach the frame-shader
+          * heuristics and the tiler. */
+         if (dmg_minx <= dmg_maxx && dmg_miny <= dmg_maxy) {
+            fb->draw_extent.minx = dmg_minx;
+            fb->draw_extent.miny = dmg_miny;
+            fb->draw_extent.maxx = dmg_maxx;
+            fb->draw_extent.maxy = dmg_maxy;
+         }
       }
 
       rts[i].format = surf->format;
@@ -959,6 +969,15 @@ void
 panfrost_batch_union_scissor(struct panfrost_batch *batch, unsigned minx,
                              unsigned miny, unsigned maxx, unsigned maxy)
 {
+   /* Ignore empty or inverted rectangles.  Unioning one would leave the
+    * batch bounds empty/inverted, and a later fragment job would program
+    * BBOX_MIN > BBOX_MAX, which the tiler reports as TILE_RANGE_FAULT
+    * (CS_FAULT 0x59).  This matters for the fullscreen blitter path, which
+    * can be reached with a fully-culled scissor (panfrost_emit_viewport
+    * computes [1,1) for zero-sized viewports). */
+   if (minx >= maxx || miny >= maxy)
+      return;
+
    batch->minx = MIN2(batch->minx, minx);
    batch->miny = MIN2(batch->miny, miny);
    batch->maxx = MAX2(batch->maxx, maxx);

@@ -3100,10 +3100,19 @@ emit_fragment_job(struct panfrost_batch *batch, const struct pan_fb_info *pfb)
    batch->maxy = MIN2(batch->maxy, fb->height);
 
    /* Rendering region must be at least 1x1; otherwise, there is nothing
-    * to do and the whole job chain should have been discarded. */
-
-   assert(batch->maxx > batch->minx);
-   assert(batch->maxy > batch->miny);
+    * to do and the whole job chain should have been discarded.  The old
+    * assert-only check was compiled out in release builds (NDEBUG), so an
+    * empty/inverted batch bbox could program BBOX_MIN > BBOX_MAX and raise
+    * TILE_RANGE_FAULT (CS_FAULT 0x59).  Clamp to a valid 1x1 region inside
+    * the framebuffer instead (and bail out when there is no drawable area). */
+   if (unlikely(batch->maxx <= batch->minx || batch->maxy <= batch->miny)) {
+      if (!fb->width || !fb->height)
+         return;
+      batch->maxx = CLAMP(batch->maxx, 1, fb->width);
+      batch->maxy = CLAMP(batch->maxy, 1, fb->height);
+      batch->minx = batch->maxx - 1;
+      batch->miny = batch->maxy - 1;
+   }
 
    JOBX(emit_fragment_job)(batch, pfb);
 }
@@ -4089,6 +4098,14 @@ panfrost_draw_fullscreen(struct panfrost_context *ctx,
       mesa_loge("prepare_draw failed");
       return;
    }
+
+   /* prepare_draw() emitted the viewport/scissor state.  Unlike the regular
+    * draw paths this fullscreen (blitter) path never consulted
+    * panfrost_batch_skip_rasterization(), so a fully-culled or zero-sized
+    * scissor still launched a draw and bumped draw_count while the batch
+    * bounds stayed empty/inverted, faulting the tiler with TILE_RANGE_FAULT. */
+   if (batch->scissor_culls_everything)
+      return;
 
 #if PAN_ARCH >= 10
    struct panfrost_uncompiled_shader *gs =
