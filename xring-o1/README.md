@@ -11,13 +11,13 @@
 本仓库是 [`Alhkxsj/mesa`](https://github.com/Alhkxsj/mesa) 的下游分叉，面向 **Xiaomi Pad 7 Ultra（XRING O1 / Mali-G925-Immortalis MC16，`mali_kbase` UAPI 1.30）**：
 
 - **`main` 分支**：干净镜像 `Alhkxsj/mesa` 上游 `main`（当前基线：`cf5d55b6f4`）。
-- **`xring-o1` 分支（默认分支）**：在 `main` 之上叠加 6 个独立 MIT 补丁 + 本目录（补丁副本、一键构建脚本、说明文档），可直接克隆构建 **PanVK + Zink/kopper** 与 **Native Gallium Panfrost** 统一驱动树。
+- **`xring-o1` 分支（默认分支）**：在 `main` 之上叠加 7 个独立 MIT 补丁 + 本目录（补丁副本、一键构建脚本、说明文档），可直接克隆构建 **PanVK + Zink/kopper** 与 **Native Gallium Panfrost** 统一驱动树。
 - **历史分支与归档标签**：
   - `archive/kbase-20261206` 标签保存旧版 `xring-o1`（`d8402859d0`）。
   - `archive/xring-o1-31831f0c` 分支保存上一版 `main@31831f0cda` 上的 8 补丁栈。
   - 旧分支 `xring-o1-native-panfrost`（`7e6aeeb847`）已被统一的 `xring-o1` 分支取代，仅作历史对照保留。
 
-> 上游 `Alhkxsj/mesa` 的 `d7d33b99..cf5d55b6f4` 已合入早期 12 个 XRING O1 补丁中的 9 个，以及本仓库先前携带的 `0007`（`24c73b23`）和 `0008`（`8a7601d2`）。当前共保留 6 个重基 MIT 补丁（均经 `git am` 与正逆向 `patch -p1 --fuzz=0` 验证）。
+> 上游 `Alhkxsj/mesa` 的 `d7d33b99..cf5d55b6f4` 已合入早期 12 个 XRING O1 补丁中的 9 个，以及本仓库先前携带的旧 `0007`（`24c73b23`）和 `0008`（`8a7601d2`）。当前共保留 7 个重基 MIT 补丁（`0001..0006` 及新增的防御性 `0007`，均经 `git am` 与正逆向 `patch -p1 --fuzz=0` 验证）。
 
 ### 补丁栈（`xring-o1/patches/`）
 
@@ -29,8 +29,9 @@
 | `0004-panvk-emit-fragment-job-for-resolve-only-empty-rende.patch` | PanVK：`CmdEndRendering2KHR` 对仅含 resolve 的空 render pass 发射 fragment job，修复目标未 resolve | 默认启用 |
 | `0005-panvk-kbase-gate-VK_EXT_multisampled_render_to_singl.patch` | PanVK/kbase：在非 Android 主机将 `VK_EXT_multisampled_render_to_single_sampled` 设为 opt-in | `PANVK_KBASE_MSRTSS=0/1`（Linux 默认 `0`） |
 | `0006-panvk-kbase-add-PANVK_KBASE_WLS_PAD-guard-for-small-.patch` | PanVK/kbase：对 `0 < wls_size <= 4096` 的小 compute WLS 分配补齐至 `pan_wls_adjust_size(wls_size) * 2` | `PANVK_KBASE_WLS_PAD=0/1`（Linux 默认 `1`） |
+| `0007-panfrost-defensive-tile-range-fault-hardening.patch` | Panfrost：面向 release（`NDEBUG`）构建的 `TILE_RANGE_FAULT`（`CS_FAULT 0x59`）防御性加固：`panfrost_batch_union_scissor()` 忽略空/反向矩形；仅当与 `KHR_partial_update` damage 的交集非空时才收窄 `draw_extent`；`emit_fragment_job()` 将空/反向 batch bbox 归一化为 framebuffer 内有效 1×1 区域（无可用区域则提前返回）；`panfrost_draw_fullscreen()` 遵守 `batch->scissor_culls_everything` | 默认启用（无环境变量开关） |
 
-> 上游 `cf5d55b6f4` 已将 `PANFROST_KBASE_GL_DEFAULT` 默认行为切换为原生 Panfrost GL 4.6；如需默认走 PanVK+Zink，请设置 `PANFROST_KBASE_GL_DEFAULT=zink` 或 `MESA_LOADER_DRIVER_OVERRIDE=zink`。原 `0007`（`24c73b23`）与 `0008`（`8a7601d2`）已合入上游主线并退休。
+> 上游 `cf5d55b6f4` 已将 `PANFROST_KBASE_GL_DEFAULT` 默认行为切换为原生 Panfrost GL 4.6；如需默认走 PanVK+Zink，请设置 `PANFROST_KBASE_GL_DEFAULT=zink` 或 `MESA_LOADER_DRIVER_OVERRIDE=zink`。旧 `0007`（`24c73b23`）与 `0008`（`8a7601d2`）已合入上游主线并退休；当前补丁栈中的 `0007-panfrost-defensive-tile-range-fault-hardening.patch` 是新增的防御性加固补丁。
 
 ### 快速复用
 
@@ -139,12 +140,12 @@ Downstream fork of [`Alhkxsj/mesa`](https://github.com/Alhkxsj/mesa) for **Xiaom
 ### Branches & Tags
 
 - **`main`**: clean mirror of upstream `Alhkxsj/mesa` `main` (currently `cf5d55b6f4`).
-- **`xring-o1` (default branch)**: unified, ready-to-build PanVK + Native Gallium Panfrost + Zink tree carrying the 6 rebased MIT patches plus this reuse kit (`xring-o1/patches/`, `xring-o1/build-xring-o1.sh`, `xring-o1/README.md`).
+- **`xring-o1` (default branch)**: unified, ready-to-build PanVK + Native Gallium Panfrost + Zink tree carrying the 7 rebased MIT patches plus this reuse kit (`xring-o1/patches/`, `xring-o1/build-xring-o1.sh`, `xring-o1/README.md`).
 - **`archive/kbase-20261206`** tag: preserves the previous `xring-o1` tip (`d8402859d0`).
 - **`archive/xring-o1-31831f0c`** branch: preserves the previous 8-patch stack on `main@31831f0cda`.
 - **`xring-o1-native-panfrost`** (`7e6aeeb847`): superseded by the unified `xring-o1` branch; kept for historical reference.
 
-9 of the earlier 12 XRING O1 patches plus former `0007` (`24c73b23`) and `0008` (`8a7601d2`) have been merged or superseded in `Alhkxsj/mesa` (`d7d33b99..cf5d55b6f4`). 6 MIT patches remain in `xring-o1/patches/`.
+9 of the earlier 12 XRING O1 patches plus the older `0007` (`24c73b23`) and `0008` (`8a7601d2`) have been merged or superseded in `Alhkxsj/mesa` (`d7d33b99..cf5d55b6f4`). 7 MIT patches remain in `xring-o1/patches/` (`0001..0006` plus the new defensive `0007`).
 
 ### Patch Stack (`xring-o1/patches/`)
 
@@ -154,8 +155,9 @@ Downstream fork of [`Alhkxsj/mesa`](https://github.com/Alhkxsj/mesa) for **Xiaom
 4. `0004-panvk-emit-fragment-job-for-resolve-only-empty-rende.patch` — PanVK: Treat active tile-internal resolve targets like clear attachments in `CmdEndRendering2KHR` so resolve-only empty render passes still emit a fragment job.
 5. `0005-panvk-kbase-gate-VK_EXT_multisampled_render_to_singl.patch` — PanVK/kbase: Gate `VK_EXT_multisampled_render_to_single_sampled` behind `PANVK_KBASE_MSRTSS` (default off on non-Android Linux, on on Android).
 6. `0006-panvk-kbase-add-PANVK_KBASE_WLS_PAD-guard-for-small-.patch` — PanVK/kbase: Guard small (`0 < wls_size <= 4096`) compute WLS allocations by padding to `pan_wls_adjust_size(wls_size) * 2` behind `PANVK_KBASE_WLS_PAD` (default on on non-Android Linux).
+7. `0007-panfrost-defensive-tile-range-fault-hardening.patch` — Panfrost: Release-safe (`NDEBUG`) `TILE_RANGE_FAULT` (`CS_FAULT 0x59`) hardening: ignore empty/inverted rectangles in `panfrost_batch_union_scissor()`, only narrow `draw_extent` to the `KHR_partial_update` damage extent when the intersection is non-empty, clamp an empty/inverted batch bbox to a valid 1x1 region inside the framebuffer (returning early if the framebuffer has no drawable area), and return early in `panfrost_draw_fullscreen()` when `batch->scissor_culls_everything` is set. Enabled by default (no environment variable toggle).
 
-> Upstream `cf5d55b6f4` flips the default kbase GL driver to native Panfrost GL 4.6; set `PANFROST_KBASE_GL_DEFAULT=zink` or `MESA_LOADER_DRIVER_OVERRIDE=zink` to keep PanVK+Zink as default. Former `0007` (`24c73b23`) and `0008` (`8a7601d2`) are now upstream and retired.
+> Upstream `cf5d55b6f4` flips the default kbase GL driver to native Panfrost GL 4.6; set `PANFROST_KBASE_GL_DEFAULT=zink` or `MESA_LOADER_DRIVER_OVERRIDE=zink` to keep PanVK+Zink as default. The older `0007` (`24c73b23`) and `0008` (`8a7601d2`) are now upstream and retired; the `0007-panfrost-defensive-tile-range-fault-hardening.patch` in the current patch stack is a separate defensive hardening patch.
 
 ### Quickstart
 
